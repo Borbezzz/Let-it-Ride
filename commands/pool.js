@@ -22,7 +22,7 @@ function buildSlabLines() {
 
 function buildMainEmbed(userId) {
   const poolData = store.getPoolData();
-  const nextHourly = poolData.lastHourlyPayout + 3600000;
+  const nextHourly = (Math.floor(Date.now() / 3600000) + 1) * 3600000;
   const minsH = Math.max(0, Math.floor((nextHourly - Date.now()) / 60000));
   const players = store.getPlayerCount();
   const share = players > 0 ? Math.floor(poolData.universalPool / players) : 0;
@@ -30,7 +30,12 @@ function buildMainEmbed(userId) {
   const netWorthTax = CONFIG.economy.pools.netWorthTax || {};
   const taxMin = netWorthTax.minNetWorth || 0;
   const baseRate = netWorthTax.baseRate || 0;
-  const basePct = (baseRate * 100).toFixed(3);
+  const basePct = (baseRate * 100).toFixed(4);
+  const wallets = store.getAllWallets();
+  const eligible = Object.keys(wallets).filter(id => /^\d{17,20}$/.test(id) && wallets[id].balance + wallets[id].bank > 0);
+  const totalWeight = eligible.reduce((sum, id) => sum + store.getSpinWeight(id), 0);
+  const odds = eligible.includes(userId) && totalWeight ? store.getSpinWeight(userId) / totalWeight : 0;
+  const { dailySpinHourLocal, dailySpinMinuteLocal } = CONFIG.bot.scheduler;
   const splitToLossPool = Math.max(0, Math.min(1, netWorthTax.splitToLossPool ?? 0.5));
   const splitToUniversal = 1 - splitToLossPool;
   const { slabLines } = buildSlabLines();
@@ -38,23 +43,23 @@ function buildMainEmbed(userId) {
   return {
     title: '🏦 Universal Pool',
     color: 0x2b2d31,
-    description: `> Hourly bank-funded net-worth tax: **${basePct}% base** (applies at **${store.formatNumber(taxMin)}+** net worth)`,
+    description: `> Hourly bank contribution: **${basePct}% base** (applies at **${store.formatNumber(taxMin)}+** in savings)`,
     fields: [
       { name: 'Pool Balance', value: `**${store.formatNumber(poolData.universalPool)}** coins`, inline: true },
-      { name: 'Your Share', value: `~**${store.formatNumber(share)}** coins`, inline: true },
+      { name: 'Average share', value: `~**${store.formatNumber(share)}** coins`, inline: true },
       { name: 'Next Payout', value: `**${minsH}m**`, inline: true },
       {
-        name: 'Net-Worth Tax Slabs',
-        value: `> Interest is paid first, then a slabbed % of whole net worth is taxed from bank.\n> Split: **${Math.round(splitToUniversal * 100)}%** to Universal Pool, **${Math.round(splitToLossPool * 100)}%** to Daily Spin Pool.\n${slabLines}`,
+        name: 'Bank contribution tiers',
+        value: `> Contributions accrue while deposited. They settle hourly or when spending savings.\n> Split: **${Math.round(splitToUniversal * 100)}%** to Universal Pool, **${Math.round(splitToLossPool * 100)}%** to Daily Spin Pool.\n${slabLines}`,
         inline: false,
       },
       {
         name: '🎰 Daily Spin Pool',
-        value: `> Total: **${store.formatNumber(poolData.lossPool)}** coins\n> Funded by the same hourly bank-funded net-worth tax\n> Spins daily at 11:15pm • Winnings multiplied by your Spin Payout Mult upgrade`,
+        value: `> Total: **${store.formatNumber(poolData.lossPool)}** coins\n> Funded by the same hourly bank tax\n> Spins at ${dailySpinHourLocal}:${String(dailySpinMinuteLocal).padStart(2, "0")} server time. Estimated chance **${(odds * 100).toFixed(2)}%** based on current wallets.\n> The winner takes the entire pool.`,
         inline: false,
       },
     ],
-    footer: { text: 'Use 📊 Breakdown to see live per-slab contribution totals' },
+    footer: { text: 'Hourly income perks weight your share (1x or 2x). The rounding remainder stays in the pool. Use 📊 Breakdown for tax totals.' },
   };
 }
 
@@ -84,7 +89,7 @@ function buildBreakdownEmbed() {
   return {
     title: '📊 Pool Contribution Breakdown',
     color: 0x2b2d31,
-    description: `Live stats since last restart — how much each net-worth slab has contributed via hourly bank tax.`,
+    description: `Total bank contributions by tier since the new rates took effect.`,
     fields: [
       {
         name: 'Per-Slab Contributions',
@@ -97,7 +102,7 @@ function buildBreakdownEmbed() {
         inline: false,
       },
     ],
-    footer: { text: 'Stats reset on bot restart • Use 🏦 Main to go back' },
+    footer: { text: 'Use 🏦 Main to go back' },
   };
 }
 

@@ -1,8 +1,10 @@
-function createDeck() {
+function createDeck(count = 1) {
   const suits = ['♥', '♦', '♣', '♠'];
   const values = ['2','3','4','5','6','7','8','9','10','J','Q','K','A'];
   const deck = [];
-  for (const s of suits) for (const v of values) deck.push({ suit: s, value: v });
+  for (let i = 0; i < count; i++) {
+    for (const suit of suits) for (const value of values) deck.push({ suit, value });
+  }
   for (let i = deck.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [deck[i], deck[j]] = [deck[j], deck[i]];

@@ -4,27 +4,21 @@ const Database = require('better-sqlite3');
 const {
   CONFIG,
   STARTING_COINS, BASE_INVEST_RATE,
-  POOL_TAX_RATE, LOSS_POOL_RATE, MYSTERY_BOX_POOLS, PREMIUM_MYSTERY_BOX_POOLS,
+  MYSTERY_BOX_POOLS, PREMIUM_MYSTERY_BOX_POOLS,
 } = require('../config');
 
+const { dailyReward, bankRates, boxWeights } = require('../utils/economy');
+
 const GAME_KEYS = CONFIG.stats.games;
-const RARITY_TIER = {
-  common: 1,
-  uncommon: 2,
-  rare: 3,
-  legendary: 4,
-  epic: 5,
-  mythic: 6,
-  divine: 7,
-};
+const RARITY_TIER = Object.fromEntries(CONFIG.ui.rarityOrder.map((rarity, i) => [rarity, i + 1]));
 const DEFAULT_RUNTIME_TUNING = { ...CONFIG.runtime.defaults };
 
 // Luck buff constants - tiered single-buff system
 const LUCK_ACTIVATION_THRESHOLD = 3;   // minimum streak to activate
-const LUCK_TIER1_CAP = 7;              // losses 3-7 give 0.5% each
-const LUCK_TIER1_RATE = 0.0025;         // 0.25% per loss in tier 1
-const LUCK_TIER2_CAP = 12;             // losses 8-12 give 0.5% each
-const LUCK_TIER2_RATE = 0.005;          // 0.5% per loss in tier 2
+const LUCK_TIER1_CAP = 7;
+const LUCK_TIER1_RATE = 0.001;
+const LUCK_TIER2_CAP = 12;
+const LUCK_TIER2_RATE = 0.002;
 const LUCK_DURATION_MS = 5 * 60 * 1000; // 5 minutes
 
 function calculateLuckBoost(streak) {
@@ -47,6 +41,10 @@ const UNLUCKY_POT_PENALTY = 0.25;
 
 const { COLLECTIBLES } = require('../config');
 
+const RARITY_SETS = Object.fromEntries(CONFIG.ui.rarityOrder.map(rarity => [
+  rarity, COLLECTIBLES.filter(item => item.rarity === rarity),
+]));
+
 const COLLECTIBLE_EFFECTS = (() => {
   const statBoosts = CONFIG.collectibles.mysteryBox.statBoostPerItem;
   const map = {};
@@ -59,11 +57,6 @@ const COLLECTIBLE_EFFECTS = (() => {
       universalDoubleChanceBonus: boosts.universalDoubleChance || 0,
       spinWeightBonus: boosts.spinWeight || 0,
       flipTripleChance: boosts.flipTripleChance || 0,
-      rouletteDoubleChance: boosts.rouletteDoubleChance || 0,
-      blackjackNaturalChance: boosts.blackjackNaturalChance || 0,
-      duelDoubleChance: boosts.duelDoubleChance || 0,
-      letitrideDoubleChance: boosts.letitrideDoubleChance || 0,
-      anyGameDoubleWinChance: boosts.anyGameDoubleWinChance || 0,
       label: null,
     };
     if (item.customEffect) {
@@ -83,7 +76,8 @@ const COLLECTIBLE_EFFECTS = (() => {
 })();
 
 // Set up the SQLite database.
-const DB_PATH = path.join(__dirname, 'gambling.db');
+const isTest = process.env.NODE_ENV === 'test';
+const DB_PATH = isTest ? ':memory:' : path.join(__dirname, 'gambling.db');
 const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');
 db.pragma('synchronous = NORMAL');     // safe with WAL, ~2x faster writes
@@ -196,23 +190,17 @@ function getInventoryBonuses(inventory) {
     minesRevealChance: 0,
     universalDoubleChanceBonus: 0,
     spinWeightBonus: 0,
-    // new game-specific chance values
     flipTripleChance: 0,
-    rouletteDoubleChance: 0,
-    blackjackNaturalChance: 0,
-    duelDoubleChance: 0,
-    letitrideDoubleChance: 0,
-    anyGameDoubleWinChance: 0,
     effectLines: [],
   };
 
   if (!Array.isArray(inventory) || inventory.length === 0) return bonuses;
 
-  // Collect unique owned ids for completion checks
+  // Extra copies are tradable, but each distinct item grants its effects once.
   const ownedIds = new Set(inventory.map(item => item.id));
 
-  for (const item of inventory) {
-    const effect = COLLECTIBLE_EFFECTS[item.id];
+  for (const id of ownedIds) {
+    const effect = COLLECTIBLE_EFFECTS[id];
     if (!effect) continue;
 
     bonuses.interestRateBonus += effect.interestRateBonus || 0;
@@ -223,11 +211,6 @@ function getInventoryBonuses(inventory) {
     bonuses.spinWeightBonus += effect.spinWeightBonus || 0;
 
     bonuses.flipTripleChance += effect.flipTripleChance || 0;
-    bonuses.rouletteDoubleChance += effect.rouletteDoubleChance || 0;
-    bonuses.blackjackNaturalChance += effect.blackjackNaturalChance || 0;
-    bonuses.duelDoubleChance += effect.duelDoubleChance || 0;
-    bonuses.letitrideDoubleChance += effect.letitrideDoubleChance || 0;
-    bonuses.anyGameDoubleWinChance += effect.anyGameDoubleWinChance || 0;
 
     if (effect.label) {
       bonuses.effectLines.push(effect.label);
@@ -238,7 +221,7 @@ function getInventoryBonuses(inventory) {
   const completionBonuses = CONFIG.collectibles.mysteryBox.collectionCompleteBonus;
   const rarityOrder = CONFIG.ui.rarityOrder;
   for (const rarity of rarityOrder) {
-    const allOfRarity = COLLECTIBLES.filter(c => c.rarity === rarity);
+    const allOfRarity = RARITY_SETS[rarity];
     const allCollected = allOfRarity.length > 0 && allOfRarity.every(c => ownedIds.has(c.id));
     if (allCollected && completionBonuses[rarity]) {
       const cb = completionBonuses[rarity];
@@ -250,20 +233,15 @@ function getInventoryBonuses(inventory) {
     }
   }
 
+  bonuses.minesRevealChance = Math.min(CONFIG.economy.limits.minesRefundChance, bonuses.minesRevealChance);
+  bonuses.flipTripleChance = Math.min(CONFIG.economy.limits.flipTripleChance, bonuses.flipTripleChance);
+
   // always include base buff lines if any
-  if (bonuses.interestRateBonus > 0) bonuses.effectLines.push(`Bank interest +${(bonuses.interestRateBonus * 100).toFixed(2)}%/day`);
+  if (bonuses.interestRateBonus > 0) bonuses.effectLines.push(`Bank interest +${Number((bonuses.interestRateBonus * 100).toFixed(5))}%/day`);
   if (bonuses.cashbackRateBonus > 0) bonuses.effectLines.push(`Cashback +${(bonuses.cashbackRateBonus * 100).toFixed(2)}%`);
   if (bonuses.mysteryBoxLuckBonus > 0) bonuses.effectLines.push(`Mystery box luck +${(bonuses.mysteryBoxLuckBonus * 100).toFixed(2)}%`);
-  if (bonuses.minesRevealChance > 0) bonuses.effectLines.push(`Mines auto-reveal save ${(bonuses.minesRevealChance * 100).toFixed(2)}%`);
-  if (bonuses.spinWeightBonus > 0) bonuses.effectLines.push(`Spin payout +${bonuses.spinWeightBonus.toFixed(2)}x`);
-
-  // game-specific lines (order doesn't matter)
-  if (bonuses.flipTripleChance > 0) bonuses.effectLines.push(`🎯 Flip Focus: ${(bonuses.flipTripleChance * 100).toFixed(2)}% chance to ×3 win`);
-  if (bonuses.rouletteDoubleChance > 0) bonuses.effectLines.push(`🎲 Roulette Rush: ${(bonuses.rouletteDoubleChance * 100).toFixed(2)}% chance to ×2 win`);
-  if (bonuses.blackjackNaturalChance > 0) bonuses.effectLines.push(`🃏 Natural Edge: ${(bonuses.blackjackNaturalChance * 100).toFixed(2)}% chance to convert a win into natural payout`);
-  if (bonuses.duelDoubleChance > 0) bonuses.effectLines.push(`⚔️ Duel Strike: ${(bonuses.duelDoubleChance * 100).toFixed(2)}% chance to ×2 duel profit`);
-  if (bonuses.letitrideDoubleChance > 0) bonuses.effectLines.push(`🏇 Riding High: ${(bonuses.letitrideDoubleChance * 100).toFixed(2)}% chance to ×2 Let-It-Ride win`);
-  if (bonuses.anyGameDoubleWinChance > 0) bonuses.effectLines.push(`🔆 Cosmic Luck: ${(bonuses.anyGameDoubleWinChance * 100).toFixed(2)}% chance to ×2 any-game win`);
+  if (bonuses.minesRevealChance > 0) bonuses.effectLines.push(`Mines stake refund ${(bonuses.minesRevealChance * 100).toFixed(2)}%`);
+  if (bonuses.spinWeightBonus > 0) bonuses.effectLines.push(`Spin weight +${bonuses.spinWeightBonus.toFixed(2)}x`);
 
   return bonuses;
 }
@@ -273,8 +251,8 @@ function getItemEffects(userId) {
   const w = getWallet(userId);
   const results = {};
   if (!w || !Array.isArray(w.inventory)) return results;
-  for (const item of w.inventory) {
-    const eff = COLLECTIBLE_EFFECTS[item.id]?.customEffect;
+  for (const id of new Set(w.inventory.map(item => item.id))) {
+    const eff = COLLECTIBLE_EFFECTS[id]?.customEffect;
     if (!eff) continue;
     results[eff.type] = (results[eff.type] || 0) + (eff.value || 0);
   }
@@ -357,6 +335,7 @@ function refreshLuckBuff(luck, now = Date.now()) {
   }
   if (!luck.buff) luck.buff = { boost: 0, expiresAt: 0, streak: 0 };
   if (luck.buff.streak === undefined) luck.buff.streak = 0;
+  luck.buff.boost = Math.min(LUCK_MAX_BOOST, luck.buff.boost || 0);
   if (luck.buff.expiresAt <= now) {
     luck.buff.boost = 0;
     luck.buff.expiresAt = 0;
@@ -414,31 +393,10 @@ function evaluateLuckOnLoss(w, now = Date.now()) {
   };
 }
 
-function evaluateLuckOnWin(w, now = Date.now()) {
-  ensureWalletStatsShape(w);
+function evaluateLuckOnWin(w) {
   const luck = w.stats.bonuses.luck;
-  // Reset the loss streak counter so the next losing streak starts fresh.
-  // The active buff is intentionally NOT cleared here  - it persists for its
-  // full 5-minute duration regardless of wins. If a new, higher-tier boost
-  // is earned during that window it will replace (not stack on) this one.
   luck.lossStreak = 0;
-  refreshLuckBuff(luck, now);
-}
-
-function applyLuckCashback(userId, lossAmount, now = Date.now()) {
-  const w = getWallet(userId);
-  ensureWalletStatsShape(w);
-  const luck = w.stats.bonuses.luck;
-  refreshLuckBuff(luck, now);
-  const boost = luck.buff.boost || 0;
-  if (boost <= 0) return 0;
-  const cashback = Math.floor(normalizeCoins(lossAmount, 0) * boost);
-  if (cashback > 0) {
-    w.balance += cashback;
-    luck.totalCashback = (luck.totalCashback || 0) + cashback;
-    saveWallets();
-  }
-  return cashback;
+  luck.buff = { boost: 0, expiresAt: 0, streak: 0 };
 }
 
 /**
@@ -675,7 +633,7 @@ function migrateFromJson() {
     } catch (e) { console.error('Pool migration error:', e); }
   }
 }
-migrateFromJson();
+if (!isTest) migrateFromJson();
 
 // Load wallet and pool data into memory.
 function loadWalletsFromDb() {
@@ -697,6 +655,44 @@ function loadPoolFromDb() {
 
 let wallets = loadWalletsFromDb();
 let poolData = loadPoolFromDb();
+
+// The public maps have stable identities. Reload their last committed entries
+// on a failed settlement, just as we do for wallets and giveaways.
+const sessionMaps = new Map();
+
+function registerSessionMaps(key, maps) {
+  sessionMaps.set(key, maps);
+}
+
+function reloadSessionMaps() {
+  for (const [key, maps] of sessionMaps) {
+    const saved = getRuntimeState(key, {});
+    for (const [name, map] of Object.entries(maps)) {
+      map.clear();
+      for (const [id, game] of Object.entries(saved?.[name] || {})) map.set(id, game);
+    }
+  }
+}
+
+// All database writes for a settlement must finish before the first Discord request.
+// On rollback, discard in-memory mutations so a later autosave cannot replay them.
+function transaction(fn) {
+  try {
+    return db.transaction(() => {
+      const result = fn();
+      if (result && typeof result.then === 'function') throw new TypeError('Expected synchronous settlement');
+      return result;
+    })();
+  } catch (error) {
+    wallets = loadWalletsFromDb();
+    poolData = loadPoolFromDb();
+    activeGiveaways = {};
+    giveawayCounter = 0;
+    loadGiveawayState();
+    reloadSessionMaps();
+    throw error;
+  }
+}
 
 function normalizeNumeric(value, fallback = 0) {
   if (typeof value === 'bigint') {
@@ -822,110 +818,54 @@ function savePool() {
 
 function getPoolData() { return poolData; }
 
-function computeTieredTax(amount, baseRate, slabs = [], finalScale = 0) {
-  if (!slabs || !slabs.length) return Math.floor(amount * baseRate);
-  let total = 0;
-  let remaining = amount;
-  let prevThreshold = 0;
-  for (const slab of slabs) {
-    const slabSize = slab.threshold - prevThreshold;
-    const applicable = Math.min(remaining, slabSize);
-    if (applicable <= 0) break;
-    total += applicable * baseRate * slab.scale;
-    remaining -= applicable;
-    prevThreshold = slab.threshold;
-  }
-  if (remaining > 0) {
-    total += remaining * baseRate * finalScale;
-  }
-  return Math.floor(total);
-}
-
-function computeTieredTaxWithSlabs(amount, baseRate, slabs = [], finalScale = 0) {
-  const result = { total: 0, slabAmounts: [] };
-  let remaining = amount;
-  let prevThreshold = 0;
-  if (slabs && slabs.length) {
-    for (let i = 0; i < slabs.length; i++) {
-      const slab = slabs[i];
-      const slabSize = slab.threshold - prevThreshold;
-      const applicable = Math.min(remaining, slabSize);
-      const contrib = applicable > 0 ? applicable * baseRate * slab.scale : 0;
-      result.slabAmounts.push(Math.floor(contrib));
-      result.total += contrib;
-      remaining -= applicable;
-      if (applicable <= 0) { result.slabAmounts.push(0); }
-      prevThreshold = slab.threshold;
-    }
-  }
-  if (remaining > 0) {
-    result.slabAmounts.push(Math.floor(remaining * baseRate * finalScale));
-    result.total += remaining * baseRate * finalScale;
-  }
-  result.total = Math.floor(result.total);
-  return result;
-}
-
-function getNetWorthPoolTaxConfig() {
-  const poolsCfg = CONFIG.economy.pools || {};
-  const taxCfg = poolsCfg.netWorthTax || {};
-  return {
-    baseRate: taxCfg.baseRate ?? poolsCfg.universalTaxRate ?? 0,
-    minNetWorth: taxCfg.minNetWorth ?? 0,
-    splitToLossPool: taxCfg.splitToLossPool ?? 0.5,
-    slabs: Array.isArray(taxCfg.slabs) ? taxCfg.slabs : [],
-    finalScale: taxCfg.finalScale ?? 0,
-  };
-}
-
-function trackPoolSlabStats(slabAmounts, totalContributed) {
-  const slabStats = getRuntimeState('poolSlabStats', {}) || {};
-  for (let i = 0; i < slabAmounts.length; i++) {
-    const key = `slab_${i}`;
-    slabStats[key] = (slabStats[key] || 0) + (slabAmounts[i] || 0);
-  }
-  slabStats._totalContributed = (slabStats._totalContributed || 0) + (totalContributed || 0);
-  setRuntimeState('poolSlabStats', slabStats);
-}
-
+// Contributions accrue on the same elapsed principal as interest. Settle them
+// before withdrawals too, so emptying the bank just before the hour cannot dodge them.
 function applyNetWorthPoolTax(userId) {
   const w = getWallet(userId);
-  const netWorth = Math.max(0, (w.balance || 0) + (w.bank || 0));
-  const cfg = getNetWorthPoolTaxConfig();
-  if (netWorth < cfg.minNetWorth || cfg.baseRate <= 0) {
-    return { taxed: 0, attemptedTax: 0, netWorth, toUniversal: 0, toLoss: 0 };
+  const interest = w.stats.interest;
+  const pending = interest.poolBySlab || [];
+  const netWorth = w.bank;
+  const stats = getPoolSlabStats();
+  let taxed = 0;
+  for (let i = 0; i < pending.length; i++) {
+    const amount = Math.min(w.bank - taxed, Math.floor(pending[i]));
+    if (amount <= 0) continue;
+    pending[i] -= amount;
+    taxed += amount;
+    const key = 'slab_' + i;
+    stats[key] = (stats[key] || 0) + amount;
   }
 
-  const slabResult = computeTieredTaxWithSlabs(netWorth, cfg.baseRate, cfg.slabs, cfg.finalScale);
-  const attemptedTax = Math.max(0, slabResult.total || 0);
-  if (attemptedTax <= 0 || (w.bank || 0) <= 0) {
-    return { taxed: 0, attemptedTax, netWorth, toUniversal: 0, toLoss: 0 };
-  }
-
-  const taxed = Math.min(w.bank || 0, attemptedTax);
-  if (taxed <= 0) return { taxed: 0, attemptedTax, netWorth, toUniversal: 0, toLoss: 0 };
-
-  w.bank -= taxed;
-  const lossSplit = Math.max(0, Math.min(1, cfg.splitToLossPool));
-  const toLoss = Math.floor(taxed * lossSplit);
+  if (!taxed) return { taxed: 0, netWorth, toUniversal: 0, toLoss: 0 };
+  const split = CONFIG.economy.pools.netWorthTax.splitToLossPool;
+  const lossShare = taxed * split + (stats.splitRemainder || 0);
+  const toLoss = Math.floor(lossShare);
   const toUniversal = taxed - toLoss;
+  stats.splitRemainder = lossShare - toLoss;
+  stats._totalContributed = (stats._totalContributed || 0) + taxed;
+  setRuntimeState('bankSlabStats', stats);
+  w.bank -= taxed;
   poolData.universalPool += toUniversal;
   poolData.lossPool += toLoss;
-
-  const ratio = attemptedTax > 0 ? taxed / attemptedTax : 0;
-  const scaledSlabAmounts = slabResult.slabAmounts.map((x) => Math.floor((x || 0) * ratio));
-  trackPoolSlabStats(scaledSlabAmounts, taxed);
-
-  return { taxed, attemptedTax, netWorth, toUniversal, toLoss };
+  return { taxed, netWorth, toUniversal, toLoss };
 }
 
-// Legacy hook kept for compatibility with game code paths.
-// Pool funding now comes from hourly net-worth tax deducted from bank.
-// NOTE: No longer called from game files - dead code retained for reference.
-// function addToUniversalPool(amount, userId) { return 0; }
+// Settle before a shop purchase or withdrawal. The hourly scheduler does the
+// same operations in a single transaction covering all eligible wallets.
+function settleBank(userId) {
+  return transaction(() => {
+    const interest = processBank(userId);
+    const { taxed } = applyNetWorthPoolTax(userId);
+    if (taxed) {
+      saveWallet(userId);
+      savePool();
+    }
+    return { interest, taxed };
+  });
+}
 
 function getPoolSlabStats() {
-  return getRuntimeState('poolSlabStats', {}) || {};
+  return getRuntimeState('bankSlabStats', {}) || {};
 }
 
 // Legacy hook kept for compatibility with game code paths.
@@ -1000,7 +940,7 @@ function getPlayerCount() {
 function getWallet(userId) {
   if (!wallets[userId]) {
     wallets[userId] = {
-      balance: STARTING_COINS, lastDaily: 0, streak: 0,
+      balance: CONFIG.economy.startingCoins, lastDaily: 0, streak: 0,
       bank: 0, lastBankPayout: Date.now(),
       interestLevel: 0, cashbackLevel: 0, spinMultLevel: 0, universalIncomeMultLevel: 0,
       inventory: [],
@@ -1031,7 +971,7 @@ function deleteWallet(userId) {
 // Reset only the purse (balance) to starting coins, keeping inventory, upgrades, bank, stats.
 function resetPurse(userId) {
   const w = getWallet(userId);
-  w.balance = STARTING_COINS;
+  w.balance = CONFIG.economy.startingCoins;
   saveWallet(userId);
 }
 
@@ -1053,8 +993,11 @@ function resetAllPursesAndBanks() {
   let count = 0;
   for (const userId of Object.keys(wallets)) {
     const w = wallets[userId];
-    w.balance = STARTING_COINS;
+    w.balance = CONFIG.economy.startingCoins;
     w.bank = 0;
+    w.lastBankPayout = Date.now();
+    w.stats.interest = { totalEarned: w.stats.interest.totalEarned, pendingCoins: 0, pendingFraction: 0,
+      lastAccrualAt: w.lastBankPayout, pendingMinutes: 0 };
     count++;
   }
   if (count > 0) saveWallets();
@@ -1064,8 +1007,9 @@ function resetAllPursesAndBanks() {
 function getBalance(userId) { return normalizeCoins(getWallet(userId).balance, 0); }
 
 function setBalance(userId, amount) {
+  if (!Number.isSafeInteger(amount) || amount < 0) throw new RangeError('Invalid balance');
   const w = getWallet(userId);
-  w.balance = normalizeCoins(amount, 0);
+  w.balance = amount;
   maybeTrackNetWorthSnapshotForWallet(w, Date.now(), 'balance');
   saveWallet(userId);
 }
@@ -1074,14 +1018,16 @@ function getInterestRate(userId) {
   const w = getWallet(userId);
   const bonuses = getInventoryBonuses(w.inventory);
   const xpInfo = getXpInfo(userId);
-  return BASE_INVEST_RATE + (w.interestLevel * CONFIG.economy.upgrades.interestPerLevel) + bonuses.interestRateBonus + xpInfo.xpBonuses.interestRate;
+  const rate = BASE_INVEST_RATE + (w.interestLevel * CONFIG.economy.upgrades.interestPerLevel) + bonuses.interestRateBonus + xpInfo.xpBonuses.interestRate;
+  return Math.min(CONFIG.economy.bank.maxDailyRate, rate);
 }
 
 function getCashbackRate(userId) {
   const w = getWallet(userId);
   const bonuses = getInventoryBonuses(w.inventory);
   const xpInfo = getXpInfo(userId);
-  return (w.cashbackLevel * CONFIG.economy.upgrades.cashbackPerLevel) + bonuses.cashbackRateBonus + xpInfo.xpBonuses.cashbackRate;
+  const rate = (w.cashbackLevel * CONFIG.economy.upgrades.cashbackPerLevel) + bonuses.cashbackRateBonus + xpInfo.xpBonuses.cashbackRate;
+  return Math.min(CONFIG.economy.limits.cashbackRate, rate);
 }
 
 function applyCashback(userId, lossAmount) {
@@ -1093,7 +1039,6 @@ function applyCashback(userId, lossAmount) {
     totalCashback += Math.floor(loss * rate);
   }
   // Luck buff no longer gives cashback  - it now boosts win chance instead.
-  // (Legacy block removed)
   const w = getWallet(userId);
   if (totalCashback > 0) {
     w.balance += totalCashback;
@@ -1109,7 +1054,8 @@ function applyLuckCashback(userId, lossAmount, now = Date.now()) {
 }
 
 function getSpinWeight(userId) {
-  return 1 + (getWallet(userId).spinMultLevel || 0) * CONFIG.economy.upgrades.spinMultPerLevel;
+  const w = getWallet(userId);
+  return 1 + w.spinMultLevel * CONFIG.economy.upgrades.spinMultPerLevel + getInventoryBonuses(w.inventory).spinWeightBonus;
 }
 
 function getUniversalIncomeDoubleChance(userId) {
@@ -1166,14 +1112,9 @@ function getUserBonuses(userId) {
     minesRevealChance: invBonuses.minesRevealChance,
     spinWeightBonus: invBonuses.spinWeightBonus,
     inventoryEffects: invBonuses.effectLines,
-    // game‑specific chances derived from collectibles
+    // Collectible triggers
     gameBuffs: {
       flipTripleChance: invBonuses.flipTripleChance,
-      rouletteDoubleChance: invBonuses.rouletteDoubleChance,
-      blackjackNaturalChance: invBonuses.blackjackNaturalChance,
-      duelDoubleChance: invBonuses.duelDoubleChance,
-      letitrideDoubleChance: invBonuses.letitrideDoubleChance,
-      anyGameDoubleWinChance: invBonuses.anyGameDoubleWinChance,
     },
     // Breakdown: base (upgrades only)
     base: {
@@ -1316,7 +1257,7 @@ function getActivePotions(userId, now = Date.now()) {
   return { lucky, unlucky };
 }
 
-function getWinChanceModifier(userId, now = Date.now()) {
+function getWinChanceModifier(userId, now = Date.now(), gameName = 'flip') {
   const potions = getActivePotions(userId, now);
   let modifier = 1.0;
   if (potions.lucky) {
@@ -1325,47 +1266,45 @@ function getWinChanceModifier(userId, now = Date.now()) {
     modifier += Math.min(stacks, 1) * LUCKY_POT_BOOST;
   }
   if (potions.unlucky) modifier -= UNLUCKY_POT_PENALTY;
-  // Losing streak win chance boost stacks on top of potions
+  if (!LUCK_ELIGIBLE_GAMES.has(gameName)) return modifier;
+  // Streak bonuses apply only to the game that awarded them.
   const w = getWallet(userId);
   ensureWalletStatsShape(w);
   const luck = w.stats.bonuses.luck;
   refreshLuckBuff(luck, now);
   const luckBoost = (luck.buff && luck.buff.boost > 0 && luck.buff.expiresAt > now) ? luck.buff.boost : 0;
-  modifier += luckBoost;
-  return modifier;
+  return Math.min(CONFIG.economy.limits.winChanceModifier, modifier + luckBoost);
+}
+
+// Called only after settling accrued interest and contributions.
+function spendFunds(w, cost) {
+  if (!Number.isSafeInteger(cost) || cost <= 0 || w.balance + w.bank < cost) return false;
+  const fromPurse = Math.min(cost, w.balance);
+  w.balance -= fromPurse;
+  w.bank -= cost - fromPurse;
+  return true;
 }
 
 function buyLuckyPot(userId) {
+  if (getActivePotions(userId).lucky) return { success: false, reason: 'already_active' };
+  settleBank(userId);
   const w = getWallet(userId);
-  ensureWalletStatsShape(w);
-  if (w.balance < LUCKY_POT_COST) return { success: false, reason: 'insufficient_funds' };
-  const now = Date.now();
-  if (!w.stats.potions) w.stats.potions = {};
-  if (!w.stats.potions.lucky) w.stats.potions.lucky = { stacks: [] };
-  if (!Array.isArray(w.stats.potions.lucky.stacks)) w.stats.potions.lucky.stacks = [];
-  // Remove expired stacks
-  w.stats.potions.lucky.stacks = w.stats.potions.lucky.stacks.filter(s => s.expiresAt > now);
-  if (w.stats.potions.lucky.stacks.length >= 1) return { success: false, reason: 'already_active' };
-  w.balance -= LUCKY_POT_COST;
-  w.stats.potions.lucky.stacks.push({ expiresAt: now + LUCKY_POT_DURATION_MS });
+  if (!spendFunds(w, LUCKY_POT_COST)) return { success: false, reason: 'insufficient_funds' };
+  w.stats.potions.lucky = { stacks: [{ expiresAt: Date.now() + LUCKY_POT_DURATION_MS }] };
   saveWallet(userId);
-  return { success: true, stacks: w.stats.potions.lucky.stacks.length };
+  return { success: true, stacks: 1 };
 }
 
 function buyUnluckyPot(buyerId, targetId) {
-  const buyer = getWallet(buyerId);
-  ensureWalletStatsShape(buyer);
-  if (buyer.balance < UNLUCKY_POT_COST) return { success: false, reason: 'insufficient_funds' };
   if (buyerId === targetId) return { success: false, reason: 'self_target' };
   if (!hasWallet(targetId)) return { success: false, reason: 'no_wallet' };
+  if (getActivePotions(targetId).unlucky) return { success: false, reason: 'already_active' };
+  settleBank(buyerId);
+  const buyer = getWallet(buyerId);
   const target = getWallet(targetId);
-  ensureWalletStatsShape(target);
-  const activePotions = getActivePotions(targetId);
-  if (activePotions.unlucky) return { success: false, reason: 'already_active' };
-  buyer.balance -= UNLUCKY_POT_COST;
+  if (!spendFunds(buyer, UNLUCKY_POT_COST)) return { success: false, reason: 'insufficient_funds' };
   target.stats.potions.unlucky = { expiresAt: Date.now() + UNLUCKY_POT_DURATION_MS, appliedBy: buyerId };
-  saveWallet(buyerId);
-  saveWallet(targetId);
+  saveTwoWallets(buyerId, targetId);
   return { success: true };
 }
 
@@ -1383,44 +1322,13 @@ function removeUnluckyPot(targetId) {
 
 function applyProfitBoost(userId, gameName, baseProfit) {
   const profit = normalizeCoins(baseProfit, 0);
-  const w = getWallet(userId);
-  if (!w) return { profit, effects: [] };
-  ensureWalletStatsShape(w);
-  const bonuses = getInventoryBonuses(w.inventory);
-
-  let final = profit;
-  const effects = [];
-
-  // generic double chance that applies to any winning game
-  if (bonuses.anyGameDoubleWinChance > 0 && Math.random() < bonuses.anyGameDoubleWinChance) {
-    final = Math.floor(final * 2);
-    effects.push('🔆 Cosmic Luck triggered: win ×2');
+  if (gameName === 'flip' && profit > 0) {
+    const { flipTripleChance } = getInventoryBonuses(getWallet(userId).inventory);
+    if (flipTripleChance && Math.random() < flipTripleChance) {
+      return { profit: profit * 3, effects: ['🪙 Quantum Coin tripled the flip profit'] };
+    }
   }
-
-  // game-specific triggers
-  if (gameName === 'flip' && bonuses.flipTripleChance > 0 && Math.random() < bonuses.flipTripleChance) {
-    final = Math.floor(final * 3);
-    effects.push('🎯 Flip Focus triggered: win ×3');
-  }
-  if (gameName === 'roulette' && bonuses.rouletteDoubleChance > 0 && Math.random() < bonuses.rouletteDoubleChance) {
-    final = Math.floor(final * 2);
-    effects.push('🎲 Roulette Rush triggered: win ×2');
-  }
-  if (gameName === 'blackjack' && bonuses.blackjackNaturalChance > 0 && Math.random() < bonuses.blackjackNaturalChance) {
-    // convert win profit into natural-style payout (additional 0.5×)
-    final = Math.floor(final * (1 + CONFIG.games.blackjack.naturalBlackjackProfitMultiplier));
-    effects.push('🃏 Natural Edge triggered: extra payout');
-  }
-  if (gameName === 'duel' && bonuses.duelDoubleChance > 0 && Math.random() < bonuses.duelDoubleChance) {
-    final = Math.floor(final * 2);
-    effects.push('⚔️ Duel Strike triggered: win ×2');
-  }
-  if (gameName === 'letitride' && bonuses.letitrideDoubleChance > 0 && Math.random() < bonuses.letitrideDoubleChance) {
-    final = Math.floor(final * 2);
-    effects.push('🏇 Riding High triggered: win ×2');
-  }
-
-  return { profit: final, effects };
+  return { profit, effects: [] };
 }
 
 function tryTriggerMinesReveal(userId) {
@@ -1436,111 +1344,60 @@ function tryTriggerMinesReveal(userId) {
   return triggered;
 }
 
-// Compute the total daily interest on `balance` using a tiered slab system.
-// Interest for each slab uses progressive rate scaling.
-// Mirrors tax-bracket semantics with an array of slab definitions.
-function computeTieredDailyInterest(balance, r) {
-  const cfg = CONFIG.economy.bank.tieredInterest;
-  if (!cfg || !cfg.slabs) return balance * r; // fallback: flat rate
-  const { slabs, finalScale } = cfg;
-  let total = 0;
-  let remaining = balance;
-  let prevThreshold = 0;
-  for (const slab of slabs) {
-    const slabSize = slab.threshold - prevThreshold;
-    const applicable = Math.min(remaining, slabSize);
-    if (applicable <= 0) break;
-    total += applicable * r * slab.scale;
-    remaining -= applicable;
-    prevThreshold = slab.threshold;
-  }
-  // Anything above the last slab threshold
-  if (remaining > 0) {
-    total += remaining * r * (finalScale || 0.001);
-  }
-  return total;
-}
-
-// Process minute-accrued bank interest, paid to bank on hourly boundaries.
-// Optimized: batches minutes in chunks up to the next payout boundary instead
-// of looping minute-by-minute (60x fewer iterations for a 24h gap).
+// Accrue the exact elapsed time at the previous balance. Keep fractional coins
+// across both hourly flushes and withdrawals. Legacy pendingMinutes is preserved.
 function processBank(userId, { forceFlush = false } = {}) {
   const w = getWallet(userId);
-  if (!w.stats.interest) w.stats.interest = { totalEarned: 0, pendingFraction: 0, pendingCoins: 0, pendingMinutes: 0, lastAccrualAt: 0 };
-  if (w.stats.interest.pendingFraction === undefined) w.stats.interest.pendingFraction = 0;
-  if (w.stats.interest.pendingCoins === undefined) w.stats.interest.pendingCoins = 0;
-  if (w.stats.interest.pendingMinutes === undefined) w.stats.interest.pendingMinutes = 0;
-  if (w.stats.interest.lastAccrualAt === undefined) w.stats.interest.lastAccrualAt = 0;
-
-  const hasPrincipal = !!w.bank && w.bank > 0;
-  const hasPending = (w.stats.interest.pendingCoins || 0) > 0 || (w.stats.interest.pendingMinutes || 0) > 0 || (w.stats.interest.pendingFraction || 0) > 0;
-  if (!hasPrincipal && !hasPending) return 0;
-
+  const state = w.stats.interest;
   const now = Date.now();
-  const minuteMs = CONFIG.economy.bank.interestAccrualMinuteMs;
-  const baseLast = w.stats.interest.lastAccrualAt || w.lastBankPayout || now;
-  const elapsedMinutes = Math.floor((now - baseLast) / minuteMs);
-  if (elapsedMinutes < 1 && !forceFlush) return 0;
+  const { interestAccrualMinuteMs: minute, payoutIntervalMinutes } = CONFIG.economy.bank;
+  const interval = minute * payoutIntervalMinutes;
+  const last = state.lastAccrualAt || w.lastBankPayout || now;
+  let elapsed = Math.max(0, now - last);
+  if (!elapsed && !forceFlush) return 0;
 
-  const r = getInterestRate(userId);
-  let pendingFraction = w.stats.interest.pendingFraction || 0;
-  let pendingCoins = w.stats.interest.pendingCoins || 0;
-  let pendingMinutes = w.stats.interest.pendingMinutes || 0;
-  let processedAt = baseLast;
-  let totalPayout = 0;
-  const payoutInterval = CONFIG.economy.bank.payoutIntervalMinutes;
-  let remainingMinutes = elapsedMinutes;
+  // An empty account must not carry elapsed time into its first deposit.
+  if (!w.bank && !state.pendingCoins) {
+    state.lastAccrualAt = w.lastBankPayout = Math.max(last, now);
+    state.pendingMinutes = 0;
+    return 0;
+  }
 
-  while (remainingMinutes > 0) {
-    // How many minutes until the next payout boundary?
-    const minutesToPayout = payoutInterval - pendingMinutes;
-    const batchMinutes = Math.min(remainingMinutes, minutesToPayout);
-
-    // Calculate interest for the entire batch at current bank balance.
-    // perMinuteRaw is constant within a batch because bank doesn't change
-    // until a payout boundary is crossed.
-    const perMinuteRaw = computeTieredDailyInterest(w.bank || 0, r) / 24 / 60;
-    const rawInterest = perMinuteRaw * batchMinutes + pendingFraction;
-    const batchInterest = Math.floor(rawInterest);
-    pendingFraction = rawInterest - batchInterest;
-    pendingCoins += batchInterest;
-    pendingMinutes += batchMinutes;
-    processedAt += batchMinutes * minuteMs;
-    remainingMinutes -= batchMinutes;
-
-    if (pendingMinutes >= payoutInterval) {
-      if (pendingCoins > 0) {
-        w.bank += pendingCoins;
-        totalPayout += pendingCoins;
-      }
-      pendingCoins = 0;
-      pendingMinutes = 0;
-      w.lastBankPayout = processedAt;
+  const rate = getInterestRate(userId);
+  const pendingTax = state.poolBySlab ||= [];
+  let pendingMs = Math.round(state.pendingMinutes * minute) % interval;
+  let payout = 0;
+  const credit = () => {
+    w.bank += state.pendingCoins;
+    payout += state.pendingCoins;
+    state.pendingCoins = 0;
+    pendingMs = 0;
+    w.lastBankPayout = Math.max(last, now) - elapsed;
+  };
+  while (elapsed > 0) {
+    const batch = Math.min(elapsed, interval - pendingMs);
+    const { dailyInterest, slabs } = bankRates(w.bank, rate);
+    const earned = dailyInterest * batch / 86400000 + state.pendingFraction;
+    state.pendingCoins += Math.floor(earned);
+    state.pendingFraction = earned - Math.floor(earned);
+    for (const [i, slab] of slabs.entries()) {
+      pendingTax[i] = (pendingTax[i] || 0) + slab.tax * batch / 3600000;
     }
+    pendingMs += batch;
+    elapsed -= batch;
+    if (pendingMs === interval) credit();
   }
+  if (forceFlush) credit();
 
-  // When forceFlush is true (hourly distribution), pay out any remaining pending coins
-  if (forceFlush && pendingCoins > 0) {
-    w.bank += pendingCoins;
-    totalPayout += pendingCoins;
-    pendingCoins = 0;
-    pendingMinutes = 0;
-    w.lastBankPayout = processedAt || now;
+  state.pendingMinutes = pendingMs / minute;
+  state.lastAccrualAt = Math.max(last, now);
+  if (payout) {
+    state.totalEarned = (state.totalEarned || 0) + payout;
+    w.stats.lifetimeEarnings += payout;
+    maybeTrackNetWorthSnapshotForWallet(w, now, 'interest');
   }
-
-  w.stats.interest.pendingFraction = pendingFraction;
-  w.stats.interest.pendingCoins = pendingCoins;
-  w.stats.interest.pendingMinutes = pendingMinutes;
-  w.stats.interest.lastAccrualAt = processedAt || now;
-
-  if (totalPayout > 0) {
-    w.stats.interest.totalEarned += totalPayout;
-    w.stats.lifetimeEarnings += totalPayout;
-    maybeTrackNetWorthSnapshotForWallet(w, Date.now(), 'interest');
-  }
-
   saveWallet(userId);
-  return totalPayout;
+  return payout;
 }
 
 // Daily reward helpers.
@@ -1561,11 +1418,12 @@ function checkDaily(userId) {
 }
 
 function claimDaily(userId) {
+  if (!checkDaily(userId).canClaim) return null;
   const w = getWallet(userId);
   const now = Date.now(), last = w.lastDaily || 0;
   if ((now - last) > CONFIG.economy.daily.streakBreakMs && last !== 0) w.streak = 1;
   else w.streak = (w.streak || 0) + 1;
-  const reward = CONFIG.economy.daily.baseReward + (CONFIG.economy.daily.streakBonusPerDay * (w.streak - 1));
+  const reward = dailyReward(w.streak);
   w.balance += reward;
   w.lastDaily = now;
   maybeTrackNetWorthSnapshotForWallet(w, now, 'daily');
@@ -1574,85 +1432,32 @@ function claimDaily(userId) {
 }
 
 // Mystery box helpers.
+function drawBox(userId, config, pools) {
+  const luck = userId ? getMysteryBoxLuckInfo(userId).totalLuck : 0;
+  const weights = boxWeights(config, luck);
+  let roll = Math.random() * weights.reduce((sum, entry) => sum + entry.weight, 0);
+  let rarity = weights.at(-1).rarity;
+  for (const entry of weights) {
+    roll -= entry.weight;
+    if (roll < 0) {
+      rarity = entry.rarity;
+      break;
+    }
+  }
+  const { items } = pools[rarity];
+  const item = items[Math.floor(Math.random() * items.length)];
+  const isHigh = RARITY_TIER[rarity] >= RARITY_TIER[config.highRarityThreshold];
+  return { ...item, _rarity: rarity, _isHighRarity: isHigh };
+}
+
 function rollMysteryBox(userId = null) {
-  let luck = 0;
-  let w = null;
-  if (userId) {
-    w = getWallet(userId);
-    ensureWalletStatsShape(w);
-    const luckInfo = getMysteryBoxLuckInfo(userId);
-    luck = Math.max(0, luckInfo.totalLuck);
-  }
-
-  const adjustedPools = Object.entries(MYSTERY_BOX_POOLS).map(([rarity, pool]) => {
-    let mult = 1;
-    const rules = CONFIG.collectibles.mysteryBox.luckWeightMultipliers[rarity];
-    if (luck > 0) {
-      if (rules) {
-        mult = 1 + (luck * rules.slope);
-        if (Number.isFinite(rules.floor)) {
-          mult = Math.max(rules.floor, mult);
-        }
-      }
-    }
-    return [rarity, { ...pool, adjustedWeight: pool.weight * mult }];
-  });
-
-  const totalW = adjustedPools.reduce((s, [, p]) => s + p.adjustedWeight, 0);
-  let roll = Math.random() * totalW;
-  for (const [rarity, pool] of adjustedPools) {
-    roll -= pool.adjustedWeight;
-    if (roll <= 0) {
-      const it = pool.items;
-      const item = it[Math.floor(Math.random() * it.length)];
-      const isHighRarity = (RARITY_TIER[rarity] || 1) >= RARITY_TIER[CONFIG.collectibles.mysteryBox.highRarityThreshold];
-      return { ...item, _rarity: rarity, _isHighRarity: isHighRarity };
-    }
-  }
-  const c = MYSTERY_BOX_POOLS.common.items;
-  const item = c[Math.floor(Math.random() * c.length)];
-  return { ...item, _rarity: 'common', _isHighRarity: false };
+  return drawBox(userId, CONFIG.collectibles.mysteryBox, MYSTERY_BOX_POOLS);
 }
 
 function rollPremiumMysteryBox(userId = null) {
-  let luck = 0;
-  if (userId) {
-    const w = getWallet(userId);
-    ensureWalletStatsShape(w);
-    const luckInfo = getMysteryBoxLuckInfo(userId);
-    luck = Math.max(0, luckInfo.totalLuck);
-  }
-
-  const adjustedPools = Object.entries(PREMIUM_MYSTERY_BOX_POOLS).map(([rarity, pool]) => {
-    let mult = 1;
-    const rules = CONFIG.collectibles.premiumMysteryBox.luckWeightMultipliers[rarity];
-    if (luck > 0 && rules) {
-      mult = 1 + (luck * rules.slope);
-      if (Number.isFinite(rules.floor)) {
-        mult = Math.max(rules.floor, mult);
-      }
-    }
-    return [rarity, { ...pool, adjustedWeight: pool.weight * mult }];
-  });
-
-  const totalW = adjustedPools.reduce((s, [, p]) => s + p.adjustedWeight, 0);
-  let roll = Math.random() * totalW;
-  for (const [rarity, pool] of adjustedPools) {
-    roll -= pool.adjustedWeight;
-    if (roll <= 0) {
-      const it = pool.items;
-      const item = it[Math.floor(Math.random() * it.length)];
-      const isHighRarity = (RARITY_TIER[rarity] || 1) >= RARITY_TIER[CONFIG.collectibles.premiumMysteryBox.highRarityThreshold];
-      return { ...item, _rarity: rarity, _isHighRarity: isHighRarity };
-    }
-  }
-  // fallback to uncommon
-  const u = PREMIUM_MYSTERY_BOX_POOLS.uncommon.items;
-  const item = u[Math.floor(Math.random() * u.length)];
-  return { ...item, _rarity: 'uncommon', _isHighRarity: false };
+  return drawBox(userId, CONFIG.collectibles.premiumMysteryBox, PREMIUM_MYSTERY_BOX_POOLS);
 }
 
-// Apply mystery box stats after a successful interaction reply.
 function applyMysteryBoxStats(userId, items) {
   const w = getWallet(userId);
   if (!w) return;
@@ -1719,36 +1524,19 @@ function formatNumberShort(num) {
 
 // Parse abbreviated amounts like 1k/1m/1b.
 function parseAmount(str, maxValue = null) {
-  if (!str) return null;
-  const trimmed = str.toLowerCase().trim();
-  const cap = (maxValue !== null && maxValue !== undefined)
-    ? normalizeCoins(maxValue, 0)
-    : null;
-  
-  // Support the special "all" keyword.
-  if (trimmed === 'all') {
-    return cap !== null ? cap : null;
-  }
-  
-  // Parse numeric values with optional k/m/b/t/qa/qi/sx suffixes.
-  const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*(k|m|b|t|qa|qi|sx)?$/);
+  if (typeof str !== 'string') return null;
+  const input = str.toLowerCase().trim();
+  if (input === 'all') return Number.isSafeInteger(maxValue) && maxValue > 0 ? maxValue : null;
+
+  // Shift decimal digits directly so "1.001k" cannot lose a coin to floating point.
+  const match = input.match(/^(\d+)(?:\.(\d+))?\s*(k|m|b|t|qa|qi|sx)?$/);
   if (!match) return null;
-  
-  let num = parseFloat(match[1]);
-  const suffix = match[2] || '';
-  
-  if (suffix === 'k') num *= 1e3;
-  else if (suffix === 'm') num *= 1e6;
-  else if (suffix === 'b') num *= 1e9;
-  else if (suffix === 't') num *= 1e12;
-  else if (suffix === 'qa') num *= 1e15;
-  else if (suffix === 'qi') num *= 1e18;
-  else if (suffix === 'sx') num *= 1e21;
-  
-  num = Math.floor(num);
-  if (cap !== null && num > cap) num = cap;
-  
-  return num > 0 ? num : null;
+  const [, whole, decimal = '', suffix = ''] = match;
+  const places = { '': 0, k: 3, m: 6, b: 9, t: 12, qa: 15, qi: 18, sx: 21 }[suffix];
+  const amount = Number(whole + decimal.slice(0, places).padEnd(places, '0'));
+  if (!Number.isSafeInteger(amount) || amount <= 0) return null;
+  if (maxValue !== null && amount > maxValue) return null;
+  return amount;
 }
 
 // Giveaway state helpers.
@@ -1802,7 +1590,7 @@ function getAllGiveaways() { return Object.values(activeGiveaways); }
 
 function joinGiveaway(giveawayId, userId) {
   const g = activeGiveaways[giveawayId];
-  if (!g || g.participants.includes(userId)) return false;
+  if (!g || g.initiatorId === userId || g.expiresAt <= Date.now() || g.participants.includes(userId)) return false;
   g.participants.push(userId);
   saveGiveawayState();
   return true;
@@ -1820,9 +1608,8 @@ function insertTopResult(arr, entry, limit = 5) {
   if (arr.length > limit) arr.length = limit;
 }
 
-// Games that qualify for the luck/pity streak system.
-// letitride is excluded because users can abuse it with tiny bets to build streaks.
-const LUCK_ELIGIBLE_GAMES = new Set(['flip', 'duel']);
+// Player-to-player duels cannot generate XP or farm a streak for a house game.
+const LUCK_ELIGIBLE_GAMES = new Set(['flip']);
 
 // ── XP System ──
 
@@ -1858,14 +1645,14 @@ function getXpInfo(userId) {
   return { totalXp, level, currentLevelXp, xpToNext, nextLevelTotal, title, xpBonuses, totalGamesPlayed: w.stats.totalGamesPlayed || 0 };
 }
 
-function awardGameXp(w) {
-  const xpPerGame = CONFIG.xp.perGame;
-  w.stats.xp = (w.stats.xp || 0) + xpPerGame;
+function awardGameXp(w, gameName, stake) {
   w.stats.totalGamesPlayed = (w.stats.totalGamesPlayed || 0) + 1;
+  if (gameName === 'duel' || stake < CONFIG.xp.minimumStake) return;
+  w.stats.xp = (w.stats.xp || 0) + CONFIG.xp.perGame;
   maybeTrackXpSnapshot(w, Date.now(), 'game');
 }
 
-function recordWin(userId, gameName, amount) {
+function recordWin(userId, gameName, amount, stake = amount) {
   const w = getWallet(userId);
   ensureWalletStatsShape(w);
   if (w.stats[gameName]) {
@@ -1874,13 +1661,13 @@ function recordWin(userId, gameName, amount) {
   w.stats.lifetimeEarnings += amount;
   insertTopResult(w.stats.topWins, { game: gameName, amount, t: Date.now() });
   if (LUCK_ELIGIBLE_GAMES.has(gameName)) evaluateLuckOnWin(w);
-  awardGameXp(w);
+  awardGameXp(w, gameName, stake);
   maybeTrackNetWorthSnapshotForWallet(w, Date.now(), `win:${gameName}`);
   saveWallet(userId);
   return { triggered: false };
 }
 
-function recordLoss(userId, gameName, amount) {
+function recordLoss(userId, gameName, amount, stake = amount) {
   const w = getWallet(userId);
   ensureWalletStatsShape(w);
   if (w.stats[gameName]) {
@@ -1888,8 +1675,9 @@ function recordLoss(userId, gameName, amount) {
   }
   w.stats.lifetimeLosses += amount;
   insertTopResult(w.stats.topLosses, { game: gameName, amount, t: Date.now() });
-  const luckResult = LUCK_ELIGIBLE_GAMES.has(gameName) ? evaluateLuckOnLoss(w) : { triggered: false };
-  awardGameXp(w);
+  const luckResult = LUCK_ELIGIBLE_GAMES.has(gameName) && amount >= CONFIG.xp.minimumStake
+    ? evaluateLuckOnLoss(w) : { triggered: false };
+  awardGameXp(w, gameName, stake);
   maybeTrackNetWorthSnapshotForWallet(w, Date.now(), `loss:${gameName}`);
   saveWallet(userId);
   return luckResult;
@@ -1903,7 +1691,10 @@ function hasWallet(userId) {
 function resetStats(userId) {
   const w = getWallet(userId);
   const totalBalance = (w.balance || 0) + (w.bank || 0);
+  const interest = { ...w.stats.interest, totalEarned: 0 };
   w.stats = DEFAULT_STATS();
+  w.stats.interest = interest;
+  w._statsShaped = false;
   w.stats.lifetimeEarnings = totalBalance;
   w.stats.lifetimeLosses = 0;
   saveWallet(userId);
@@ -2024,7 +1815,7 @@ function getCollectionStats(userId) {
 
   const byRarity = {};
   for (const rarity of rarityOrder) {
-    const allOfRarity = COLLECTIBLES.filter(c => c.rarity === rarity);
+    const allOfRarity = RARITY_SETS[rarity];
     const owned = allOfRarity.filter(c => ownedIds.has(c.id));
     byRarity[rarity] = {
       total: allOfRarity.length,
@@ -2123,12 +1914,13 @@ function countDuplicates(userId) {
 }
 
 module.exports = {
+  transaction, registerSessionMaps,
   getPoolData, savePool,
   applyNetWorthPoolTax, clearHourlyPool, clearDailySpinPool,
   getAllWallets, getWallet, hasWallet, deleteWallet, resetPurse, resetAllPursesAndBanks,
-  getBalance, setBalance,
+  getBalance, setBalance, spendFunds,
   getInterestRate, getCashbackRate, applyCashback, applyLuckCashback,
-  getSpinWeight, getUniversalIncomeDoubleChance, processBank,
+  getSpinWeight, getUniversalIncomeDoubleChance, processBank, settleBank,
   getUserBonuses, getMysteryBoxLuckInfo, getUserPityStatus,
   getCollectionStats,
   applyProfitBoost, tryTriggerMinesReveal, getItemEffects,

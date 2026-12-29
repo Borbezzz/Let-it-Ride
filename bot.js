@@ -25,11 +25,17 @@ const shopCmd = require('./commands/shop');
 const dbBackup = require('./utils/dbBackup');
 const { renderChartToBuffer } = require('./utils/renderChart');
 const {
+  settleUniversalPool, settleDailySpin, settleGiveaway,
+} = require('./utils/pools');
+const {
   getGraphPalette, formatTimeframe, historyKeyForType,
   pickSlotSeconds, buildAdaptiveLabels, getGraphCandidateIds,
   buildSeriesByRange, resolveGraphWindow,
   LIVE_GRAPH_SLOT_SECONDS, LIVE_GRAPH_MAX_USERS, LIVE_GRAPH_TIMEFRAMES,
 } = require('./utils/graphBuilder');
+
+let universalPoolRunning = false;
+let dailySpinRunning = false;
 
 // Load required environment values from .env.
 const TOKEN = process.env.TOKEN;
@@ -120,7 +126,7 @@ async function resolveKnownUsers(ids) {
       })
     );
     for (let j = 0; j < batch.length; j++) {
-      if (results[j]) {
+      if (results[j] && !results[j].bot) {
         usersById.set(batch[j], results[j]);
         validIds.push(batch[j]);
       } else {
@@ -264,7 +270,7 @@ function buildLiveGraphControlRows(session, usersById) {
 const commands = [
   new SlashCommandBuilder().setName('balance').setDescription('Check your coin balance'),
   new SlashCommandBuilder().setName('daily').setDescription('Claim your daily coins'),
-  new SlashCommandBuilder().setName('flip').setDescription('Flip coins, instant 50/50')
+  new SlashCommandBuilder().setName('flip').setDescription(`Flip coins at a base win chance of ${CONFIG.games.flip.winChance * 100}%`)
     .addStringOption(o => o.setName('amount').setDescription(`Bet per flip (e.g. ${CONFIG.commands.amountExamples})`).setRequired(true))
     .addIntegerOption(o => o.setName('quantity').setDescription(`Number of flips (${CONFIG.commands.limits.flipQuantity.min}-${CONFIG.commands.limits.flipQuantity.max})`).setMinValue(CONFIG.commands.limits.flipQuantity.min).setMaxValue(CONFIG.commands.limits.flipQuantity.max)),
   new SlashCommandBuilder().setName('blackjack').setDescription('Play blackjack')
@@ -326,123 +332,97 @@ async function registerCommands() {
 
 // Distribute hourly bank interest and universal pool shares.
 async function distributeUniversalPool() {
-  const removedInvalid = pruneInvalidWalletIds();
-  if (removedInvalid > 0) {
-    console.log(`Pruned ${removedInvalid} invalid wallet id(s) before hourly distribution.`);
-  }
-
-  const wallets = store.getAllWallets();
-  const poolData = store.getPoolData();
-  const allIds = Object.keys(wallets);
-  const { validIds: ids, usersById, unresolvedIds } = await resolveKnownUsers(allIds);
-
-  if (unresolvedIds.length > 0) {
-    console.log(`Skipped ${unresolvedIds.length} unresolved wallet id(s) for hourly payout.`);
-  }
-
-  if (ids.length === 0) return;
-
-  const interestRows = [];
-  const taxRows = [];
-  let totalTaxCollected = 0;
-  for (const id of ids) {
-    const interest = store.processBank(id, { forceFlush: true });
-    interestRows.push({ id, interest });
-
-    const taxResult = store.applyNetWorthPoolTax(id);
-    if (taxResult.taxed > 0) {
-      taxRows.push({ id, taxed: taxResult.taxed, netWorth: taxResult.netWorth });
-      totalTaxCollected += taxResult.taxed;
+  if (universalPoolRunning) return;
+  universalPoolRunning = true;
+  try {
+    const removedInvalid = pruneInvalidWalletIds();
+    if (removedInvalid > 0) {
+      console.log(`Pruned ${removedInvalid} invalid wallet id(s) before hourly distribution.`);
     }
-  }
 
-  // Flat pool distribution: everyone gets an equal share.
-  let share = ids.length > 0 && poolData.universalPool > 0
-    ? Math.floor(poolData.universalPool / ids.length)
-    : 0;
+    const wallets = store.getAllWallets();
+    const allIds = Object.keys(wallets);
+    const { validIds: ids, usersById, unresolvedIds } = await resolveKnownUsers(allIds);
 
-  const doubledPayouts = [];
-  let totalDistributed = 0;
-  if (poolData.universalPool > 0 && share > 0) {
-    for (const id of ids) {
-      const doubleChance = store.getUniversalIncomeDoubleChance(id);
-      const guaranteed = Math.floor(doubleChance);
-      const frac = doubleChance - guaranteed;
-      const totalMult = 1 + guaranteed + (Math.random() < frac ? 1 : 0);
-      const payout = share * totalMult;
-      store.getWallet(id).bank += payout;
-      store.trackUniversalIncome(id, payout);
-      totalDistributed += share;
-      if (totalMult > 1) {
-        doubledPayouts.push({ id, payout, mult: totalMult });
+    if (unresolvedIds.length > 0) {
+      console.log(`Skipped ${unresolvedIds.length} unresolved wallet id(s) for hourly payout.`);
+    }
+
+    if (ids.length === 0) return;
+
+    const weightedEntries = ids.filter(store.hasWallet).map((id) => {
+      const chance = Math.max(0, Math.min(1, Number(store.getUniversalIncomeDoubleChance(id)) || 0));
+      return { id, weight: Math.random() < chance ? 2 : 1 };
+    });
+    const distribution = settleUniversalPool(store, weightedEntries);
+    const { interestRows, contributors, totalTaxCollected } = distribution;
+    const doubledPayouts = distribution.shares
+      .filter((entry) => entry.weight === 2 && entry.amount > 0)
+      .map((entry) => ({ id: entry.id, payout: entry.amount, mult: 2 }));
+
+    const channel = await client.channels.fetch(HOURLY_PAYOUT_CHANNEL_ID).catch((err) => {
+      console.error(`Hourly channel fetch failed for ${HOURLY_PAYOUT_CHANNEL_ID}:`, err);
+      return null;
+    });
+    if (channel) {
+      // Cap the interest table to top 25 earners to avoid massive messages
+      const sortedInterestRows = [...interestRows].sort((a, b) => b.interest - a.interest).slice(0, 25);
+      // Batch-resolve usernames in parallel
+      const rowUserResults = await Promise.all(
+        sortedInterestRows.map(row => {
+          const cached = usersById.get(row.id);
+          if (cached) return Promise.resolve(cached);
+          return client.users.fetch(row.id).catch(() => null);
+        })
+      );
+      const rows = [];
+      for (let i = 0; i < sortedInterestRows.length; i++) {
+        const u = rowUserResults[i];
+        const name = (u ? u.username : 'Unknown').substring(0, 14).padEnd(14);
+        rows.push(`${name} ${store.formatNumber(sortedInterestRows[i].interest).padStart(11)}`);
       }
-    }
-    poolData.universalPool -= totalDistributed;
-  }
 
-  poolData.lastHourlyPayout = Date.now();
-  store.savePool();
-  store.saveWallets();
+      let table = '**Hourly Bank Interest (paid to bank)**\n```\nPlayer          Interest\n-------------- -----------\n';
+      table += rows.join('\n');
+      table += '\n```';
 
-  const channel = await client.channels.fetch(HOURLY_PAYOUT_CHANNEL_ID).catch((err) => {
-    console.error(`Hourly channel fetch failed for ${HOURLY_PAYOUT_CHANNEL_ID}:`, err);
-    return null;
-  });
-  if (channel) {
-    // Cap the interest table to top 25 earners to avoid massive messages
-    const sortedInterestRows = [...interestRows].sort((a, b) => b.interest - a.interest).slice(0, 25);
-    // Batch-resolve usernames in parallel
-    const rowUserResults = await Promise.all(
-      sortedInterestRows.map(row => {
-        const cached = usersById.get(row.id);
-        if (cached) return Promise.resolve(cached);
-        return client.users.fetch(row.id).catch(() => null);
-      })
-    );
-    const rows = [];
-    for (let i = 0; i < sortedInterestRows.length; i++) {
-      const u = rowUserResults[i];
-      const name = (u ? u.username : 'Unknown').substring(0, 14).padEnd(14);
-      rows.push(`${name} ${store.formatNumber(sortedInterestRows[i].interest).padStart(11)}`);
-    }
-
-    let table = '**Hourly Bank Interest (paid to bank)**\n```\nPlayer          Interest\n-------------- -----------\n';
-    table += rows.join('\n');
-    table += '\n```';
-
-    await channel.send(table).catch((err) => {
-      console.error(`Hourly interest message send failed for ${HOURLY_PAYOUT_CHANNEL_ID}:`, err);
-    });
-    if (totalTaxCollected > 0) {
+      await channel.send(table).catch((err) => {
+        console.error(`Hourly interest message send failed for ${HOURLY_PAYOUT_CHANNEL_ID}:`, err);
+      });
+      if (totalTaxCollected > 0) {
+        await channel.send(
+          `Bank contributions collected at payout: **${store.formatNumber(totalTaxCollected)}** coins (${contributors} players).`
+        ).catch((err) => {
+          console.error(`Hourly tax message send failed for ${HOURLY_PAYOUT_CHANNEL_ID}:`, err);
+        });
+      }
       await channel.send(
-        `Net-worth tax collected from bank this hour: **${store.formatNumber(totalTaxCollected)}** coins (${taxRows.length} players).`
+        `Universal income paid from the pool: **${store.formatNumber(distribution.distributed)}** coins across ${distribution.shares.length} players this hour. Remaining pool: **${store.formatNumber(distribution.remainder)}** coins.`
       ).catch((err) => {
-        console.error(`Hourly tax message send failed for ${HOURLY_PAYOUT_CHANNEL_ID}:`, err);
+        console.error(`Hourly universal message send failed for ${HOURLY_PAYOUT_CHANNEL_ID}:`, err);
       });
+      if (doubledPayouts.length > 0) {
+        const lines = await Promise.all(doubledPayouts.slice(0, 15).map(async (entry) => {
+          const u = usersById.get(entry.id) || await client.users.fetch(entry.id).catch(() => null);
+          const name = u ? u.username : 'Unknown';
+          return `**${name}** got **${entry.mult}x** share weight (**${store.formatNumber(entry.payout)}** total).`;
+        }));
+        if (doubledPayouts.length > lines.length) lines.push(`…and ${doubledPayouts.length - lines.length} more.`);
+        await channel.send(`✨ **Players with two shares**\n${lines.join('\n')}`).catch((err) => {
+          console.error(`Hourly perk message send failed for ${HOURLY_PAYOUT_CHANNEL_ID}:`, err);
+        });
+      }
+    } else {
+      console.error(`Hourly payout completed but announcement failed: channel ${HOURLY_PAYOUT_CHANNEL_ID} not accessible.`);
     }
-    await channel.send(
-      `Universal income paid to bank: **${store.formatNumber(share)}** coins per player this hour (${ids.length} players).`
-    ).catch((err) => {
-      console.error(`Hourly universal message send failed for ${HOURLY_PAYOUT_CHANNEL_ID}:`, err);
-    });
-    if (doubledPayouts.length > 0) {
-      const lines = await Promise.all(doubledPayouts.map(async (entry) => {
-        const u = usersById.get(entry.id) || await client.users.fetch(entry.id).catch(() => null);
-        const name = u ? u.username : 'Unknown';
-        return `**${name}** got **${entry.mult}x** universal income (**${store.formatNumber(entry.payout)}** total).`;
-      }));
-      await channel.send(`✨ **Hourly Universal Income Mult Procs**\n${lines.join('\n')}`).catch((err) => {
-        console.error(`Hourly perk message send failed for ${HOURLY_PAYOUT_CHANNEL_ID}:`, err);
-      });
-    }
-  } else {
-    console.error(`Hourly payout skipped: channel ${HOURLY_PAYOUT_CHANNEL_ID} not accessible.`);
-  }
 
-  console.log(`Hourly distribution complete. Players: ${ids.length}, universal share: ${share}, tax collected: ${totalTaxCollected}`);
-  await postLifeStatistics().catch((err) => {
-    console.error('Life stats update failed after hourly distribution:', err);
-  });
+    console.log(`Hourly distribution complete. Players: ${ids.length}, universal income paid: ${distribution.distributed}, tax collected: ${totalTaxCollected}`);
+    await postLifeStatistics().catch((err) => {
+      console.error('Life stats update failed after hourly distribution:', err);
+    });
+  } finally {
+    universalPoolRunning = false;
+  }
 }
 
 async function postLifeStatistics() {
@@ -620,7 +600,7 @@ async function postLifeStatistics() {
     `**Live Economy Snapshot**\n` +
     `• Universal Pool: **${store.formatNumber(poolData.universalPool || 0)}**\n` +
     `• Daily Spin Pool: **${store.formatNumber(poolData.lossPool || 0)}**\n` +
-    `• Current Hourly Payout Per Player: **${store.formatNumber(share)}**\n` +
+    `• Average hourly share before contributions: **${store.formatNumber(share)}**\n` +
     `• Graph Timeframe: ${formatTimeframe(DEFAULT_GRAPH_TIMEFRAME_SEC)}\n` +
     `• Players in Graph: ${shouldRefreshGraph ? datasets.length : publicGraphState.datasetsCount}\n` +
     `• Last Updated: <t:${Math.floor(Date.now() / 1000)}:R>`;
@@ -878,10 +858,11 @@ async function buildLeaderboardBoard(title = '**Leaderboard**') {
 
 // Run the daily spin payout.
 async function runDailySpin() {
-  pruneInvalidWalletIds();
-  const poolData = store.getPoolData();
-  if (poolData.lossPool <= 0) return;
+  if (dailySpinRunning) return;
+  dailySpinRunning = true;
   try {
+    pruneInvalidWalletIds();
+    if (store.getPoolData().lossPool <= 0) return;
     const channel = await client.channels.fetch(DAILY_EVENTS_CHANNEL_ID).catch(() => null);
     if (!channel) return;
     const wallets = store.getAllWallets();
@@ -906,8 +887,8 @@ async function runDailySpin() {
         })
       );
       for (let j = 0; j < batch.length; j++) {
-        if (results[j]) {
-          entries.push({ id: batch[j], total: (wallets[batch[j]].balance || 0) + (wallets[batch[j]].bank || 0), username: results[j].username });
+        if (results[j] && !results[j].bot) {
+          entries.push({ id: batch[j], username: results[j].username });
         } else {
           unresolvedByFetch.push(batch[j]);
         }
@@ -918,25 +899,26 @@ async function runDailySpin() {
     }
     if (entries.length === 0) return;
 
-    const basePrize = poolData.lossPool;
-    let roll = Math.random() * entries.length;
-    let winner = entries[0];
-    for (const e of entries) { roll -= 1; if (roll <= 0) { winner = e; break; } }
-
-    const spinMult = store.getSpinWeight(winner.id);
-    const prize = Math.floor(basePrize * spinMult);
-    store.getWallet(winner.id).balance += prize;
-    store.trackDailySpinWin(winner.id, prize);
-    poolData.lossPool = 0;
-    poolData.lastDailySpin = Date.now();
-    store.savePool(); store.saveWallets();
+    // Wallets can change while Discord resolves the names.
+    const currentWallets = store.getAllWallets();
+    const weightedEntries = entries.filter(({ id }) => {
+      const w = currentWallets[id];
+      return w && w.balance + w.bank > 0;
+    }).map((entry) => ({
+      ...entry,
+      weight: Math.max(0, Number(store.getSpinWeight(entry.id)) || 0),
+    }));
+    const settlement = settleDailySpin(store, weightedEntries);
+    if (!settlement) return;
+    const { winner, prize } = settlement;
+    const basePrize = prize;
+    const spinWeight = winner.weight;
 
     const names = [];
-    for (const e of entries) {
+    for (const e of weightedEntries) {
       names.push(e.username || 'Unknown');
     }
     const winnerName = winner.username || 'Unknown';
-    const winnerMult = store.getSpinWeight(winner.id);
 
     const arrows = ['▶', '▷', '►', '▹'];
     let msg = await channel.send(`🎰 **DAILY SPIN** 🎰\nBase Pool: **${store.formatNumber(basePrize)}** coins\n\nSpinning...`);
@@ -948,11 +930,12 @@ async function runDailySpin() {
     await new Promise(r => setTimeout(r, 1200));
     await msg.edit(
       `🎰 **DAILY SPIN** 🎰\nBase Pool: **${store.formatNumber(basePrize)}** coins\n\n` +
-      `🎉🎉🎉\n<@${winner.id}> (**${winnerName}**) WINS **${store.formatNumber(prize)}** COINS!\nPayout Mult: **x${winnerMult.toFixed(1)}**\n🎉🎉🎉`
+      `🎉🎉🎉\n<@${winner.id}> (**${winnerName}**) WINS **${store.formatNumber(prize)}** COINS!\nSpin odds weight: **x${spinWeight.toFixed(2)}**\n🎉🎉🎉`
     );
     await postLifeStatistics().catch(() => null);
-    console.log(`Daily spin: ${winnerName} won ${prize} (base ${basePrize}, mult x${spinMult.toFixed(1)})`);
+    console.log(`Daily spin: ${winnerName} won ${prize} (pool ${basePrize}, odds weight x${spinWeight.toFixed(2)})`);
   } catch (err) { console.error("Daily spin error:", err); }
+  finally { dailySpinRunning = false; }
 }
 
 // Active giveaway timers keyed by giveaway ID.
@@ -961,8 +944,9 @@ const giveawayTimers = new Map();
 // Resolve a single giveaway by ID once its timer fires.
 async function resolveGiveaway(giveawayId) {
   try {
-    const giveaway = store.getGiveaway(giveawayId);
-    if (!giveaway) return; // already resolved or never existed
+    const settlement = settleGiveaway(store, giveawayId);
+    if (!settlement) return; // expired giveaway was already settled or not found
+    const { giveaway, winnerId, refunded } = settlement;
 
     const announceChannelId = giveaway.channelId || ANNOUNCE_CHANNEL_ID;
     const channel = announceChannelId
@@ -976,14 +960,8 @@ async function resolveGiveaway(giveawayId) {
         .setDisabled(true),
     );
 
-    if (giveaway.participants.length > 0) {
-      // Pick a random winner from participants.
-      const winner = giveaway.participants[Math.floor(Math.random() * giveaway.participants.length)];
-      store.getWallet(winner).balance += giveaway.amount;
-      store.trackGiveawayWin(winner, giveaway.amount);
-      store.trackGiveawayCreated(giveaway.initiatorId, giveaway.amount);
-      store.saveWallets();
-
+    if (!refunded) {
+      const winner = winnerId;
       const initiatorUser = await client.users.fetch(giveaway.initiatorId).catch(() => null);
       const initiatorName = initiatorUser ? initiatorUser.username : 'Unknown';
 
@@ -1009,10 +987,6 @@ async function resolveGiveaway(giveawayId) {
         ).catch(() => {});
       }
     } else {
-      // Refund the host if nobody joined.
-      store.getWallet(giveaway.initiatorId).balance += giveaway.amount;
-      store.saveWallets();
-
       const giveawayMessageLine = giveaway.message ? `\nMessage: ${giveaway.message}` : '';
 
       if (channel && giveaway.messageId) {
@@ -1034,7 +1008,6 @@ async function resolveGiveaway(giveawayId) {
       }
     }
 
-    store.removeGiveaway(giveaway.id);
   } catch (err) { console.error('Giveaway resolve error:', err); }
 }
 
@@ -1048,8 +1021,10 @@ function scheduleGiveawayTimer(giveawayId) {
   const delay = Math.max(0, giveaway.expiresAt - Date.now());
   const t = setTimeout(() => {
     giveawayTimers.delete(giveawayId);
-    resolveGiveaway(giveawayId);
-  }, delay);
+    // Node truncates delays beyond about 25 days to one millisecond.
+    if (Date.now() < giveaway.expiresAt) scheduleGiveawayTimer(giveawayId);
+    else resolveGiveaway(giveawayId);
+  }, Math.min(delay, 2 ** 31 - 1));
   giveawayTimers.set(giveawayId, t);
 }
 
@@ -1264,7 +1239,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
   try {
     // Apply pending bank interest whenever a user runs a command.
-    store.processBank(userId);
+    if (!['bank', 'balance', 'deposit', 'withdraw'].includes(cmd)) store.processBank(userId);
 
     switch (cmd) {
       case 'balance':      return await balanceCmd.handleBalance(interaction);
@@ -1318,4 +1293,3 @@ client.on(Events.InteractionCreate, async (interaction) => {
 });
 
 client.login(TOKEN);
-//test

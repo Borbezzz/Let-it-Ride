@@ -1,74 +1,76 @@
+const { randomUUID } = require('node:crypto');
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const { CONFIG } = require('../config');
 const store = require('../data/store');
 
 const MINES_ROWS = CONFIG.games.mines.rows;
 const MINES_COLS = CONFIG.games.mines.cols;
-const MINES_TOTAL = CONFIG.games.mines.total;
-
+const MINES_TOTAL = CONFIG.games.mines.total || MINES_ROWS * MINES_COLS;
 const activeMines = new Map();
+const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
-/* ── Pity announcement ──────────────────────────────────── */
-
-async function maybeAnnouncePityTrigger(interaction, userId, pityResult) {
-  if (!pityResult || !pityResult.triggered) return;
-  const channel = interaction.channel;
-  if (!channel || typeof channel.send !== 'function') return;
-
-  const boostPct = (pityResult.winChanceBoost * 100).toFixed(1);
-  await channel.send({
-    embeds: [{
-      description: `☘ <@${userId}> luck triggered: **+${boostPct}%** win chance boost | loss streak: ${pityResult.lossStreak}`,
-      color: 0x57f287,
-    }],
-  }).catch(() => null);
+function safePositiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0;
 }
 
-/* ── Session persistence (debounced) ────────────────────── */
-
-let _minesPersistTimer = null;
-const _MINES_PERSIST_DELAY_MS = 2000;
+store.registerSessionMaps('session:mines', { activeMines });
 
 function persistMinesSessions() {
-  if (_minesPersistTimer) return;
-  _minesPersistTimer = setTimeout(() => {
-    _minesPersistTimer = null;
-    store.setRuntimeState('session:mines', {
-      activeMines: Object.fromEntries(activeMines),
-    });
-  }, _MINES_PERSIST_DELAY_MS);
+  store.setRuntimeState('session:mines', { activeMines: Object.fromEntries(activeMines) });
 }
 
 function restoreMinesSessions() {
   const state = store.getRuntimeState('session:mines', null);
-  if (!state || typeof state !== 'object') return;
-  if (state.activeMines && typeof state.activeMines === 'object') {
+  if (!state || typeof state !== 'object' || !state.activeMines || typeof state.activeMines !== 'object') return;
+  const restored = {};
+  let migrated = false;
+  store.transaction(() => {
     for (const [uid, game] of Object.entries(state.activeMines)) {
-      activeMines.set(uid, game);
+      if (!game || !Number.isSafeInteger(game.bet) || game.bet <= 0) continue;
+      if (game.version === 2 && typeof game.sessionId === 'string' && Array.isArray(game.grid)) {
+        restored[uid] = game;
+        continue;
+      }
+      // Old mine buttons do not carry a session identity. Refund their escrowed
+      // stake once, then replace the saved session record in the same DB tx.
+      const balance = store.getBalance(uid);
+      if (!Number.isSafeInteger(balance + game.bet)) continue;
+      store.setBalance(uid, balance + game.bet);
+      migrated = true;
     }
-  }
+    for (const [uid, game] of Object.entries(restored)) activeMines.set(uid, game);
+    if (migrated) store.setRuntimeState('session:mines', { activeMines: restored });
+  });
 }
 
 restoreMinesSessions();
 
-/* ── Grid helpers ───────────────────────────────────────── */
-
-function createMinesGrid(mc) {
-  const g = Array(MINES_TOTAL).fill(false);
-  let p = 0;
-  while (p < mc) {
-    const i = Math.floor(Math.random() * MINES_TOTAL);
-    if (!g[i]) { g[i] = true; p++; }
+function createMinesGrid(mineCount) {
+  const grid = Array(MINES_TOTAL).fill(false);
+  // Partial Fisher–Yates samples unique tiles in a bounded number of draws.
+  const positions = grid.map((_, i) => i);
+  for (let i = 0; i < mineCount; i++) {
+    const j = i + Math.floor(Math.random() * (MINES_TOTAL - i));
+    [positions[i], positions[j]] = [positions[j], positions[i]];
+    grid[positions[i]] = true;
   }
-  return g;
+  return grid;
 }
 
-function getMinesMultiplier(revealed, mc) {
-  if (revealed === 0) return 1;
-  const safe = MINES_TOTAL - mc;
-  let m = 1;
-  for (let i = 0; i < revealed; i++) m *= (MINES_TOTAL - i) / (safe - i);
-  return Math.max(1, m);
+function getMinesMultiplier(revealed, mineCount) {
+  if (revealed <= 0) return 1;
+  const safeTiles = MINES_TOTAL - mineCount;
+  if (!Number.isInteger(revealed) || revealed > safeTiles) return 0;
+  let survivalProbability = 1;
+  for (let i = 0; i < revealed; i++) survivalProbability *= (safeTiles - i) / (MINES_TOTAL - i);
+  const returnRate = CONFIG.games.mines.returnRate;
+  return Number.isFinite(returnRate) && returnRate >= 0 ? returnRate / survivalProbability : 0;
+}
+
+function grossPayout(game) {
+  const raw = game.bet * game.multiplier;
+  if (!Number.isFinite(raw) || raw < 0 || raw > MAX_SAFE) return null;
+  return Math.floor(raw);
 }
 
 function renderMinesGrid(game) {
@@ -77,19 +79,20 @@ function renderMinesGrid(game) {
     const row = new ActionRowBuilder();
     for (let c = 0; c < MINES_COLS; c++) {
       const idx = r * MINES_COLS + c;
-      const btn = new ButtonBuilder()
-        .setCustomId(`mines_${idx}_${game.oddsUserId}`)
+      const button = new ButtonBuilder()
+        .setCustomId(`mines_${idx}_${game.sessionId}_${game.revision}_${game.oddsUserId}`)
         .setStyle(game.revealed[idx] ? ButtonStyle.Success : ButtonStyle.Secondary);
-      if (game.revealed[idx]) btn.setLabel(CONFIG.games.mines.symbols.revealedSafe).setDisabled(true);
-      else btn.setLabel(CONFIG.games.mines.symbols.hidden);
-      row.addComponents(btn);
+      if (game.revealed[idx]) button.setLabel(CONFIG.games.mines.symbols.revealedSafe).setDisabled(true);
+      else button.setLabel(CONFIG.games.mines.symbols.hidden);
+      row.addComponents(button);
     }
     rows.push(row);
   }
+  const payout = grossPayout(game);
   rows.push(new ActionRowBuilder().addComponents(
     new ButtonBuilder()
-      .setCustomId(`mines_cashout_${game.oddsUserId}`)
-      .setLabel(`Cash Out (+${store.formatNumber(Math.floor(game.bet * game.multiplier) - game.bet)})`)
+      .setCustomId(`mines_cashout_${game.sessionId}_${game.revision}_${game.oddsUserId}`)
+      .setLabel(`Cash Out (+${store.formatNumber((payout ?? game.bet) - game.bet)})`)
       .setStyle(ButtonStyle.Primary)
       .setDisabled(game.revealedCount === 0)
   ));
@@ -97,277 +100,201 @@ function renderMinesGrid(game) {
 }
 
 function gridToString(game, hitIdx) {
-  let gr = '';
+  let output = '';
   for (let r = 0; r < MINES_ROWS; r++) {
     for (let c = 0; c < MINES_COLS; c++) {
       const i = r * MINES_COLS + c;
-      if (hitIdx !== undefined && i === hitIdx) gr += `${CONFIG.games.mines.symbols.explodedMine} `;
-      else if (game.grid[i]) gr += `${CONFIG.games.mines.symbols.mine} `;
-      else if (game.revealed[i]) gr += `${CONFIG.games.mines.symbols.revealedSafe} `;
-      else gr += `${CONFIG.games.mines.symbols.hidden} `;
+      if (hitIdx !== undefined && i === hitIdx) output += `${CONFIG.games.mines.symbols.explodedMine} `;
+      else if (game.grid[i]) output += `${CONFIG.games.mines.symbols.mine} `;
+      else if (game.revealed[i]) output += `${CONFIG.games.mines.symbols.revealedSafe} `;
+      else output += `${CONFIG.games.mines.symbols.hidden} `;
     }
-    gr += '\n';
+    output += '\n';
   }
-  return gr;
+  return output;
 }
 
 function buildFullGrid(game) {
-  let gr = '';
+  let output = '';
   for (let r = 0; r < MINES_ROWS; r++) {
     for (let c = 0; c < MINES_COLS; c++) {
       const i = r * MINES_COLS + c;
-      gr += game.grid[i] ? `${CONFIG.games.mines.symbols.mine} ` : `${CONFIG.games.mines.symbols.revealedSafe} `;
+      output += game.grid[i] ? `${CONFIG.games.mines.symbols.mine} ` : `${CONFIG.games.mines.symbols.revealedSafe} `;
     }
-    gr += '\n';
+    output += '\n';
   }
-  return gr;
+  return output;
 }
-
-/* ── Embed builders ─────────────────────────────────────── */
 
 function buildMinesEmbed({ title, grid, color, description, fields = [] }) {
-  const embed = {
-    title: `💣 ${title}`,
-    description: grid ? `\`\`\`\n${grid}\`\`\`\n${description || ''}` : (description || ''),
-    color,
-    fields,
-  };
-  return embed;
+  return { title: `💣 ${title}`, description: grid ? `\`\`\`\n${grid}\`\`\`\n${description || ''}` : (description || ''), color, fields };
 }
 
-/* ── Slash command handler ──────────────────────────────── */
+function error(text) {
+  return { embeds: [{ description: text, color: 0xed4245 }], ephemeral: true };
+}
+
+function settleGame(uid, game, amount, recordWin = false) {
+  const balance = store.getBalance(uid);
+  if (!Number.isSafeInteger(balance + amount)) return false;
+  if (recordWin && amount > game.bet) store.recordWin(uid, 'mines', amount - game.bet, game.bet);
+  store.setBalance(uid, balance + amount);
+  activeMines.delete(uid);
+  persistMinesSessions();
+  return store.getBalance(uid);
+}
 
 async function handleCommand(interaction) {
-  const userId = interaction.user.id;
-  const rawAmount = interaction.options.getString('amount');
-  const balance = store.getBalance(userId);
-  if (balance <= 0) {
-    return interaction.reply({
-      embeds: [{ description: `You don't have enough coins. Balance: **${store.formatNumber(balance)}**`, color: 0xed4245 }],
-      ephemeral: true,
-    });
+  const uid = interaction.user.id;
+  if (activeMines.has(uid)) return interaction.reply(error('Finish or let your current Mines game expire first.'));
+  const balance = store.getBalance(uid);
+  if (!safePositiveInteger(balance)) return interaction.reply(error(`You don't have enough coins. Balance: **${store.formatNumber(balance)}**`));
+  const bet = store.parseAmount(interaction.options.getString('amount'), balance);
+  if (!safePositiveInteger(bet)) return interaction.reply({ content: CONFIG.commands.invalidAmountText, ephemeral: true });
+  const mineCount = interaction.options.getInteger('mines');
+  const safeCount = MINES_TOTAL - mineCount;
+  const mineLimits = CONFIG.commands.limits.minesCount;
+  if (!Number.isInteger(mineCount) || mineCount < mineLimits.min || mineCount > mineLimits.max || safeCount < 1) {
+    return interaction.reply({ content: `Choose between ${mineLimits.min} and ${mineLimits.max} mines.`, ephemeral: true });
   }
-
-  const bet = store.parseAmount(rawAmount, balance);
-  if (!bet || bet <= 0) {
+  const maxMultiplier = getMinesMultiplier(safeCount, mineCount);
+  const maxPayout = Math.floor(bet * maxMultiplier);
+  if (!Number.isSafeInteger(maxPayout) || !Number.isSafeInteger(balance - bet + maxPayout)) {
     return interaction.reply({ content: CONFIG.commands.invalidAmountText, ephemeral: true });
   }
 
-  const mc = interaction.options.getInteger('mines');
-  const bal = store.getBalance(userId);
-  if (bet > bal) {
-    return interaction.reply({
-      embeds: [{ description: `You only have **${store.formatNumber(bal)}**`, color: 0xed4245 }],
-      ephemeral: true,
-    });
-  }
-  if (mc >= MINES_TOTAL) return interaction.reply({ content: `Max ${MINES_TOTAL - 1} mines`, ephemeral: true });
-
-  store.setBalance(userId, bal - bet);
-  const g = {
-    bet, mineCount: mc, grid: createMinesGrid(mc),
-    revealed: Array(MINES_TOTAL).fill(false), revealedCount: 0,
-    multiplier: 1, oddsUserId: userId, createdAt: Date.now(),
-  };
-  activeMines.set(userId, g);
-  persistMinesSessions();
-  return interaction.reply({
-    embeds: [{
-      title: '💣 Mines',
-      description: `${mc} mines, ${MINES_TOTAL - mc} safe tiles\nRevealed: **0** | **1.00x**`,
-      color: 0x5865f2,
-      footer: { text: `Bet: ${store.formatNumber(bet)}` },
-    }],
-    components: renderMinesGrid(g),
+  const game = store.transaction(() => {
+    const currentBalance = store.getBalance(uid);
+    if (activeMines.has(uid) || !safePositiveInteger(currentBalance) || bet > currentBalance || !Number.isSafeInteger(currentBalance - bet + maxPayout)) return null;
+    store.setBalance(uid, currentBalance - bet);
+    const created = {
+      version: 2,
+      sessionId: randomUUID().replaceAll('-', ''),
+      revision: 0,
+      bet,
+      mineCount,
+      grid: createMinesGrid(mineCount),
+      revealed: Array(MINES_TOTAL).fill(false),
+      revealedCount: 0,
+      multiplier: 1,
+      oddsUserId: uid,
+      createdAt: Date.now(),
+    };
+    activeMines.set(uid, created);
+    persistMinesSessions();
+    return created;
   });
-}
-
-/* ── Button handler ─────────────────────────────────────── */
-
-async function handleButton(interaction, parts) {
-  const uid = parts[parts.length - 1];
-  if (interaction.user.id !== uid) return interaction.reply({ content: "Not your game!", ephemeral: true });
-  const game = activeMines.get(uid);
-  if (!game) return interaction.reply({ content: "Expired!", ephemeral: true });
-
-  // ── Cashout ──
-  if (parts[1] === 'cashout') {
-    const baseWin = Math.floor(game.bet * game.multiplier);
-    let finalWin = baseWin;
-    let tax = 0;
-    if (baseWin > game.bet) {
-      const baseProfit = baseWin - game.bet;
-      const { profit: boostedProfit, effects } = store.applyProfitBoost(uid, 'mines', baseProfit);
-      finalWin = game.bet + boostedProfit;
-      store.recordWin(uid, 'mines', boostedProfit);
-      if (effects && effects.length) {
-        // append effects to description later
-      }
-    }
-    store.setBalance(uid, store.getBalance(uid) + finalWin);
-    activeMines.delete(uid);
-    persistMinesSessions();
-    const gr = gridToString(game);
-    const detailParts = [
-      `${game.revealedCount} tiles at **${game.multiplier.toFixed(2)}x**`,
-      `Won **+${store.formatNumber(finalWin - game.bet)}**`,
-    ];
-    detailParts.push(`Balance: **${store.formatNumber(store.getBalance(uid))}**`);
-    return interaction.update({
-      content: '',
-      embeds: [buildMinesEmbed({
-        title: 'Mines - Cashed Out',
-        grid: gr,
-        color: 0x57f287,
-        description: detailParts.join('\n'),
-      })],
-      components: [],
-    });
-  }
-
-  // ── Reveal tile ──
-  const ti = parseInt(parts[1]);
-  if (game.revealed[ti]) return interaction.reply({ content: "Already revealed!", ephemeral: true });
-
-  // ── Hit a mine ──
-  if (game.grid[ti]) {
-    const savedByCharm = store.tryTriggerMinesReveal(uid);
-    if (savedByCharm) {
-      game.revealed[ti] = true;
-      game.revealedCount++;
-      game.multiplier = getMinesMultiplier(game.revealedCount, game.mineCount);
-      persistMinesSessions();
-
-      // Perfect clear after charm
-      if (game.revealedCount >= MINES_TOTAL - game.mineCount) {
-        const baseWin = Math.floor(game.bet * game.multiplier);
-        let finalWin = baseWin;
-        if (baseWin > game.bet) {
-          const baseProfit = baseWin - game.bet;
-          const { profit: boostedProfit, effects } = store.applyProfitBoost(uid, 'mines', baseProfit);
-          const pityResult = store.recordWin(uid, 'mines', boostedProfit);
-          await maybeAnnouncePityTrigger(interaction, uid, pityResult);
-          finalWin = game.bet + boostedProfit;
-          if (effects && effects.length) {
-            // could show effects in embed later if desired
-          }
-        }
-        store.setBalance(uid, store.getBalance(uid) + finalWin);
-        activeMines.delete(uid);
-        persistMinesSessions();
-        return interaction.update({
-          content: '',
-          embeds: [buildMinesEmbed({
-            title: 'Mines - Charm Save + Perfect Clear!',
-            grid: buildFullGrid(game),
-            color: 0x57f287,
-            description: `✨ Mines Charm saved you from a mine!\nPerfect clear payout: **+${store.formatNumber(finalWin - game.bet)}**\nBalance: **${store.formatNumber(store.getBalance(uid))}**`,
-          })],
-          components: [],
-        });
-      }
-
-      return interaction.update({
-        embeds: [{
-          title: '💣 Mines - ✨ Charm Save!',
-          description: `Mines Charm saved you from a mine!\nRevealed: **${game.revealedCount}** | **${game.multiplier.toFixed(2)}x**\nPotential: **+${store.formatNumber(Math.floor(game.bet * game.multiplier) - game.bet)}**`,
-          color: 0x57f287,
-          footer: { text: `Bet: ${store.formatNumber(game.bet)}` },
-        }],
-        components: renderMinesGrid(game),
-      });
-    }
-
-    // Actually hit a mine - loss
-    const potentialCashout = Math.floor(game.bet * game.multiplier);
-    const pityResult = store.recordLoss(uid, 'mines', game.bet);
-    await maybeAnnouncePityTrigger(interaction, uid, pityResult);
-    const cb = store.applyCashback(uid, game.bet);
-    activeMines.delete(uid);
-    persistMinesSessions();
-    const gr = gridToString(game, ti);
-    const detailParts = [`Lost **${store.formatNumber(game.bet)}** (initial bet)`];
-    if (game.revealedCount > 0) {
-      detailParts.push(`Missed cashout: **+${store.formatNumber(potentialCashout - game.bet)}** (${game.multiplier.toFixed(2)}x)`);
-    }
-    if (cb > 0) detailParts.push(`+${store.formatNumber(cb)} cashback`);
-    detailParts.push(`Balance: **${store.formatNumber(store.getBalance(uid))}**`);
-    return interaction.update({
-      content: '',
-      embeds: [buildMinesEmbed({
-        title: 'Mines - BOOM',
-        grid: gr,
-        color: 0xed4245,
-        description: detailParts.join('\n'),
-      })],
-      components: [],
-    });
-  }
-
-  // ── Safe tile ──
-  game.revealed[ti] = true;
-  game.revealedCount++;
-  game.multiplier = getMinesMultiplier(game.revealedCount, game.mineCount);
-  persistMinesSessions();
-
-  // Perfect clear
-  if (game.revealedCount >= MINES_TOTAL - game.mineCount) {
-    const baseWin = Math.floor(game.bet * game.multiplier);
-    let finalWin = baseWin;
-    let clearTax = 0;
-    if (baseWin > game.bet) {
-      const baseProfit = baseWin - game.bet;
-      const { profit: boostedProfit, effects } = store.applyProfitBoost(uid, 'mines', baseProfit);
-      const pityResult = store.recordWin(uid, 'mines', boostedProfit);
-      await maybeAnnouncePityTrigger(interaction, uid, pityResult);
-      finalWin = game.bet + boostedProfit;
-      if (effects && effects.length) {
-        // effects could be added to detailParts below
-      }
-    }
-    store.setBalance(uid, store.getBalance(uid) + finalWin);
-    activeMines.delete(uid);
-    persistMinesSessions();
-    const detailParts = [`Won **+${store.formatNumber(finalWin - game.bet)}**`];
-    detailParts.push(`Balance: **${store.formatNumber(store.getBalance(uid))}**`);
-    return interaction.update({
-      content: '',
-      embeds: [buildMinesEmbed({
-        title: 'Mines - PERFECT CLEAR',
-        grid: buildFullGrid(game),
-        color: 0x57f287,
-        description: detailParts.join('\n'),
-      })],
-      components: [],
-    });
-  }
-
-  // Normal reveal continue
-  return interaction.update({
-    embeds: [{
-      title: '💣 Mines',
-      description: `${game.mineCount} mines\nRevealed: **${game.revealedCount}** | **${game.multiplier.toFixed(2)}x**\nPotential: **+${store.formatNumber(Math.floor(game.bet * game.multiplier) - game.bet)}**`,
-      color: 0x5865f2,
-      footer: { text: `Bet: ${store.formatNumber(game.bet)}` },
-    }],
+  if (!game) return interaction.reply(error(`Not enough coins. You only have **${store.formatNumber(store.getBalance(uid))}**`));
+  return interaction.reply({
+    embeds: [{ title: '💣 Mines', description: `${mineCount} mines, ${safeCount} safe tiles\nRevealed: **0** | **1.00x**`, color: 0x5865f2, footer: { text: `Bet: ${store.formatNumber(bet)}` } }],
     components: renderMinesGrid(game),
   });
 }
 
-/* ── Session expiry ─────────────────────────────────────── */
+async function handleButton(interaction, parts) {
+  const uid = parts[parts.length - 1];
+  const revision = Number(parts[parts.length - 2]);
+  const sessionId = parts[parts.length - 3];
+  if (interaction.user.id !== uid) return interaction.reply({ content: 'Not your game!', ephemeral: true });
+  const game = activeMines.get(uid);
+  if (!game || game.sessionId !== sessionId || game.revision !== revision || game.version !== 2) return interaction.reply({ content: 'Expired!', ephemeral: true });
+
+  if (parts[1] === 'cashout') {
+    if (game.revealedCount === 0) return interaction.reply({ content: 'Reveal at least one safe tile before cashing out.', ephemeral: true });
+    const result = store.transaction(() => {
+      if (activeMines.get(uid) !== game || game.sessionId !== sessionId || game.revision !== revision) return null;
+      const payout = grossPayout(game);
+      if (payout === null) return null;
+      const balance = settleGame(uid, game, payout, true);
+      if (balance === false) return false;
+      return { payout, balance };
+    });
+    if (result === null || result === false) return interaction.reply({ content: 'This game could not be settled safely.', ephemeral: true });
+    return interaction.update({ content: '', embeds: [buildMinesEmbed({
+      title: 'Mines - Cashed Out', grid: gridToString(game), color: 0x57f287,
+      description: `${game.revealedCount} tiles at **${game.multiplier.toFixed(2)}x**\nWon **+${store.formatNumber(result.payout - game.bet)}**\nBalance: **${store.formatNumber(result.balance)}**`,
+    })], components: [] });
+  }
+
+  const tileIndex = Number(parts[1]);
+  if (!Number.isInteger(tileIndex) || tileIndex < 0 || tileIndex >= MINES_TOTAL) return interaction.reply({ content: 'Invalid tile.', ephemeral: true });
+  if (game.revealed[tileIndex]) return interaction.reply({ content: 'Already revealed!', ephemeral: true });
+
+  const outcome = store.transaction(() => {
+    if (activeMines.get(uid) !== game || game.sessionId !== sessionId || game.revision !== revision) return { error: 'expired' };
+    if (game.grid[tileIndex]) {
+      if (store.tryTriggerMinesReveal(uid)) {
+        const balance = store.getBalance(uid);
+        if (!Number.isSafeInteger(balance + game.bet)) return { error: 'limit' };
+        store.setBalance(uid, balance + game.bet);
+        activeMines.delete(uid);
+        persistMinesSessions();
+        return { charm: true, balance: store.getBalance(uid) };
+      }
+      store.recordLoss(uid, 'mines', game.bet);
+      const cashback = store.applyCashback(uid, game.bet);
+      const balance = store.getBalance(uid);
+      activeMines.delete(uid);
+      persistMinesSessions();
+      return { busted: true, cashback, balance };
+    }
+
+    game.revealed[tileIndex] = true;
+    game.revealedCount++;
+    game.multiplier = getMinesMultiplier(game.revealedCount, game.mineCount);
+    if (game.revealedCount >= MINES_TOTAL - game.mineCount) {
+      const payout = grossPayout(game);
+      if (payout === null) return { error: 'limit' };
+      const balance = settleGame(uid, game, payout, true);
+      if (balance === false) return { error: 'limit' };
+      return { cleared: true, payout, balance };
+    }
+    game.revision++;
+    game.sessionId = randomUUID().replaceAll('-', '');
+    persistMinesSessions();
+    return { safe: true };
+  });
+
+  if (outcome.error === 'expired') return interaction.reply({ content: 'Expired!', ephemeral: true });
+  if (outcome.error === 'limit') return interaction.reply({ content: 'This payout exceeds the safe coin limit. The game is still active.', ephemeral: true });
+  if (outcome.charm) return interaction.update({ content: '', embeds: [buildMinesEmbed({
+    title: 'Mines - Charm Save', grid: gridToString(game, tileIndex), color: 0x57f287,
+    description: `✨ Mines Charm ended the round and returned your original stake of **${store.formatNumber(game.bet)}**.\nBalance: **${store.formatNumber(outcome.balance)}**`,
+  })], components: [] });
+  if (outcome.busted) {
+    const cashback = outcome.cashback > 0 ? `\n+${store.formatNumber(outcome.cashback)} cashback` : '';
+    return interaction.update({ content: '', embeds: [buildMinesEmbed({
+      title: 'Mines - BOOM', grid: gridToString(game, tileIndex), color: 0xed4245,
+      description: `Lost **${store.formatNumber(game.bet)}**${cashback}\nBalance: **${store.formatNumber(outcome.balance)}**`,
+    })], components: [] });
+  }
+  if (outcome.cleared) return interaction.update({ content: '', embeds: [buildMinesEmbed({
+    title: 'Mines - PERFECT CLEAR', grid: buildFullGrid(game), color: 0x57f287,
+    description: `Won **+${store.formatNumber(outcome.payout - game.bet)}**\nBalance: **${store.formatNumber(outcome.balance)}**`,
+  })], components: [] });
+  return interaction.update({ embeds: [{
+    title: '💣 Mines',
+    description: `${game.mineCount} mines\nRevealed: **${game.revealedCount}** | **${game.multiplier.toFixed(2)}x**\nPotential payout: **${store.formatNumber(grossPayout(game))}**`,
+    color: 0x5865f2, footer: { text: `Bet: ${store.formatNumber(game.bet)}` },
+  }], components: renderMinesGrid(game) });
+}
 
 function expireSessions(ttlMs) {
   const now = Date.now();
   let expired = 0;
-  for (const [uid, game] of activeMines) {
-    if (game.createdAt && now - game.createdAt > ttlMs) {
-      store.setBalance(uid, store.getBalance(uid) + game.bet);
-      activeMines.delete(uid);
-      expired++;
+  store.transaction(() => {
+    for (const [uid, game] of activeMines) {
+      if (game.createdAt && now - game.createdAt > ttlMs) {
+        const balance = store.getBalance(uid);
+        if (!Number.isSafeInteger(balance + game.bet)) continue;
+        store.setBalance(uid, balance + game.bet);
+        activeMines.delete(uid);
+        expired++;
+      }
     }
-  }
-  if (expired > 0) persistMinesSessions();
+    if (expired > 0) persistMinesSessions();
+  });
   return expired;
 }
 
-module.exports = { handleCommand, handleButton, activeMines, expireSessions };
+module.exports = { handleCommand, handleButton, activeMines, expireSessions, createMinesGrid, getMinesMultiplier };

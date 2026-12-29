@@ -16,8 +16,13 @@ async function handleGive(interaction) {
   if (target.bot) return interaction.reply({ embeds: [{ color: 0xed4245, description: "Can't give to a bot." }] });
   if (amount > bal) return interaction.reply({ embeds: [{ color: 0xed4245, description: `You only have **${store.formatNumber(bal)}**` }] });
 
-  store.setBalance(userId, bal - amount);
-  store.setBalance(target.id, store.getBalance(target.id) + amount);
+  if (!Number.isSafeInteger(store.getBalance(target.id) + amount)) {
+    return interaction.reply({ content: 'The gift exceeds the recipient’s wallet limit.', ephemeral: true });
+  }
+  store.transaction(() => {
+    store.setBalance(userId, store.getBalance(userId) - amount);
+    store.setBalance(target.id, store.getBalance(target.id) + amount);
+  });
   return interaction.reply({ embeds: [{
     color: 0x57f287,
     title: '💸 Gift',

@@ -15,35 +15,16 @@ function getBankNavRow(userId, activePage) {
   );
 }
 
-function computeTieredDailyInterest(balance, r) {
-  const cfg = CONFIG.economy.bank.tieredInterest;
-  if (!cfg || !cfg.slabs) return balance * r;
-  const { slabs, finalScale } = cfg;
-  let total = 0;
-  let remaining = balance;
-  let prevThreshold = 0;
-  for (const slab of slabs) {
-    const slabSize = slab.threshold - prevThreshold;
-    const applicable = Math.min(remaining, slabSize);
-    if (applicable <= 0) break;
-    total += applicable * r * slab.scale;
-    remaining -= applicable;
-    prevThreshold = slab.threshold;
-  }
-  if (remaining > 0) {
-    total += remaining * r * (finalScale || 0.001);
-  }
-  return total;
-}
+const { bankRates } = require('../utils/economy');
 
 function buildBankOverviewEmbed(userId, payout) {
   const w = store.getWallet(userId);
   const r = store.getInterestRate(userId);
   const bank = w.bank || 0;
-  const dailyInterest = Math.floor(computeTieredDailyInterest(bank, r));
+  const rates = bankRates(bank, r);
+  const dailyInterest = Math.floor(rates.dailyInterest);
   const hourlyInterest = Math.floor(dailyInterest / 24);
-  const last = w.lastBankPayout || Date.now();
-  const next = last + 3600000;
+  const next = (Math.floor(Date.now() / 3600000) + 1) * 3600000;
   const rem = Math.max(0, next - Date.now());
   const mins = Math.floor(rem / 60000);
   const pending = (w.stats?.interest?.pendingCoins || 0);
@@ -57,13 +38,13 @@ function buildBankOverviewEmbed(userId, payout) {
     },
     {
       name: 'Interest Rate',
-      value: `> **${(r * 100).toFixed(2)}%**/day - Lv ${w.interestLevel || 0}/${CONFIG.economy.upgrades.maxLevel}\n> Paid hourly to your bank`,
+      value: `> **${(r * 100).toFixed(4)}%**/day - Lv ${w.interestLevel || 0}/${CONFIG.economy.upgrades.maxLevel}\n> Paid hourly to your bank`,
       inline: true,
     },
     { name: '\u200b', value: '\u200b', inline: false },
     {
       name: 'Estimates',
-      value: `> Hourly: ~**${store.formatNumber(hourlyInterest)}** coins\n> Daily: ~**${store.formatNumber(dailyInterest)}** coins`,
+      value: `> Hourly: ~**${store.formatNumber(hourlyInterest)}** coins\n> Daily gross: ~**${store.formatNumber(dailyInterest)}** coins\n> Daily pool contribution: ~**${store.formatNumber(Math.floor(rates.hourlyTax * 24))}** coins`,
       inline: true,
     },
     {
@@ -99,37 +80,14 @@ function buildBankBreakdownEmbed(userId) {
   const w = store.getWallet(userId);
   const r = store.getInterestRate(userId);
   const bank = w.bank || 0;
-  const cfg = CONFIG.economy.bank.tieredInterest;
-  const slabs = cfg?.slabs || [];
-  const finalScale = cfg?.finalScale ?? 0.001;
-
-  const slabData = [];
-  let remaining = bank;
-  let prevThreshold = 0;
-  let totalDaily = 0;
-  for (const slab of slabs) {
-    const slabSize = slab.threshold - prevThreshold;
-    const inSlab = Math.min(remaining, slabSize);
-    const earn = Math.floor(inSlab * r * slab.scale);
-    totalDaily += earn;
-    slabData.push({ from: prevThreshold, to: slab.threshold, scale: slab.scale, inSlab, earn });
-    remaining -= inSlab;
-    prevThreshold = slab.threshold;
-    if (remaining <= 0) break;
-  }
-  let finalEarn = 0;
-  if (remaining > 0) {
-    finalEarn = Math.floor(remaining * r * finalScale);
-    totalDaily += finalEarn;
-    slabData.push({ from: prevThreshold, to: null, scale: finalScale, inSlab: remaining, earn: finalEarn });
-  }
-
-  const rPct = (r * 100).toFixed(2);
+  const { slabs: slabData, dailyInterest } = bankRates(bank, r);
+  const totalDaily = Math.floor(dailyInterest);
+  const rPct = (r * 100).toFixed(4);
 
   const fields = [
     {
       name: 'Your Rate (r)',
-      value: `> **${rPct}%**/day (base ${(CONFIG.economy.bank.baseInvestRate * 100).toFixed(0)}% + Lv${w.interestLevel || 0} upgrades + items)`,
+      value: `> **${rPct}%**/day (base ${(CONFIG.economy.bank.baseInvestRate * 100).toFixed(2)}% + Lv${w.interestLevel || 0} upgrades + items)`,
       inline: false,
     },
   ];
@@ -142,7 +100,7 @@ function buildBankBreakdownEmbed(userId) {
     const scaleLabel = s.scale === 1 ? 'r' : `r x ${s.scale}`;
     fields.push({
       name: `Slab ${i + 1}: ${store.formatNumber(s.from)} to ${toLabel} - rate = ${scaleLabel}`,
-      value: `> In slab: **${store.formatNumber(s.inSlab)}** coins\n> Rate: **${rateFmt}%** - ~**${store.formatNumber(s.earn)}**/day`,
+      value: `> In slab: **${store.formatNumber(s.inSlab)}** coins\n> Rate: **${rateFmt}%** - ~**${store.formatNumber(Math.floor(s.earn))}**/day`,
       inline: false,
     });
   }
@@ -157,7 +115,7 @@ function buildBankBreakdownEmbed(userId) {
   return {
     title: '🏦 Bank - Tiered Interest Breakdown',
     color: 0x2b2d31,
-    description: '> Interest is calculated in slabs like tax brackets. Higher balances earn at a lower marginal rate, but every slab still contributes.',
+    description: '> Only the coins within each tier earn its rate. Pool contributions use the same tiers and settle hourly or before spending savings.',
     fields,
   };
 }

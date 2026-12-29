@@ -2,6 +2,10 @@
   "name": "gambling",
   "version": "1.0.0",
   "main": "bot.js",
+  "scripts": {
+    "test": "node --test",
+    "simulate": "node scripts/simulate-economy.js"
+  },
   "dependencies": {
     "better-sqlite3": "^12.6.2",
     "chart.js": "^4.5.1",

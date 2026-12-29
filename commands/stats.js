@@ -392,7 +392,7 @@ function renderXpPage(username, userId, wallet) {
 
   const bonuses = xp.xpBonuses;
   const bonusLines = [
-    `> ⭐ Bank Interest: **+${(bonuses.interestRate * 100).toFixed(2)}%**`,
+    `> ⭐ Bank Interest: **+${(bonuses.interestRate * 100).toFixed(4)}%**`,
     `> ⭐ Loss Cashback: **+${(bonuses.cashbackRate * 100).toFixed(3)}%**`,
     `> ⭐ Income Double Chance: **+${(bonuses.universalDoubleChance * 100).toFixed(1)}%**`,
   ].join('\n');
@@ -408,7 +408,7 @@ function renderXpPage(username, userId, wallet) {
       },
       {
         name: '◉ Experience',
-        value: `> Total XP: **${store.formatNumber(xp.totalXp)}**\n> Games Played: **${store.formatNumber(xp.totalGamesPlayed)}**\n> XP/Game: **${CONFIG.xp.perGame}**`,
+        value: `> Total XP: **${store.formatNumber(xp.totalXp)}**\n> Games Played: **${store.formatNumber(xp.totalGamesPlayed)}**\n> XP per qualifying game: **${CONFIG.xp.perGame}** (stake ≥ ${CONFIG.xp.minimumStake}, excluding duels)`,
         inline: true,
       },
       {
@@ -683,11 +683,10 @@ async function handleStatsButton(interaction) {
     console.error('Interaction context:', {
       customId: interaction.customId,
       userId: interaction.user.id,
-      parsed: parsed,
       stack: err && err.stack
     });
     if (!interaction.replied && !interaction.deferred) {
-      return interaction.reply({ content: `Something went wrong while updating stats.\nError: ${err && err.message}`, ephemeral: true });
+      return interaction.reply({ content: 'Something went wrong while updating stats.', ephemeral: true });
     }
   }
 }
@@ -728,7 +727,7 @@ async function handleStatsSelectMenu(interaction) {
       stack: err && err.stack
     });
     if (!interaction.replied && !interaction.deferred) {
-      return interaction.reply({ content: `Something went wrong while updating stats.\nError: ${err && err.message}`, ephemeral: true });
+      return interaction.reply({ content: 'Something went wrong while updating stats.', ephemeral: true });
     }
   }
 }

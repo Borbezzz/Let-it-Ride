@@ -32,7 +32,7 @@ async function handleDaily(interaction) {
   }
   const r = store.claimDaily(userId);
   const sm = r.streak > 1
-    ? `\n🔥 ${r.streak} day streak! (+${store.formatNumber(CONFIG.economy.daily.streakBonusPerDay * (r.streak - 1))} bonus)`
+    ? `\n🔥 ${r.streak} day streak! (+${store.formatNumber(r.reward - CONFIG.economy.daily.baseReward)} bonus)`
     : '';
   return interaction.reply({ embeds: [{
     color: 0x57f287,
@@ -50,46 +50,50 @@ async function handleDeposit(interaction) {
     ? store.parseAmount(rawAmount, bal)
     : interaction.options.getInteger('amount');
 
-  if (!amount || amount <= 0) {
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
     return interaction.reply({ embeds: [{ color: 0xed4245, description: CONFIG.commands.invalidAmountText }] });
   }
 
   if (amount > bal) return interaction.reply({ embeds: [{ color: 0xed4245, description: `You only have **${store.formatNumber(bal)}**` }] });
   store.processBank(userId);
   const w = store.getWallet(userId);
-  w.balance -= amount; w.bank += amount;
+  if (!Number.isSafeInteger(w.bank + amount)) return interaction.reply({ content: CONFIG.commands.invalidAmountText, ephemeral: true });
+  w.balance -= amount;
+  w.bank += amount;
   if (!w.lastBankPayout) w.lastBankPayout = Date.now();
   store.saveWallet(userId);
   const rate = store.getInterestRate(userId);
   return interaction.reply({ embeds: [{
     color: 0x57f287,
     title: '🏦 Deposit',
-    description: `Deposited **${store.formatNumber(amount)}** to bank\nBank: **${store.formatNumber(w.bank)}** (${(rate * 100).toFixed(0)}% daily, paid hourly)\nPurse: **${store.formatNumber(w.balance)}**`,
+    description: `Deposited **${store.formatNumber(amount)}** to bank\nBank: **${store.formatNumber(w.bank)}** (${(rate * 100).toFixed(4)}% daily, paid hourly)\nPurse: **${store.formatNumber(w.balance)}**`,
   }] });
 }
 
 async function handleWithdraw(interaction) {
   const userId = interaction.user.id;
   const rawAmount = interaction.options.getString('amount');
-  let w = store.getWallet(userId);
+  const { taxed } = store.settleBank(userId);
+  const w = store.getWallet(userId);
 
   const amount = rawAmount && typeof rawAmount === 'string'
     ? store.parseAmount(rawAmount, w.bank)
     : interaction.options.getInteger('amount');
 
-  if (!amount || amount <= 0) {
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
     return interaction.reply({ embeds: [{ color: 0xed4245, description: CONFIG.commands.invalidAmountText }] });
   }
 
   if (amount > w.bank) return interaction.reply({ embeds: [{ color: 0xed4245, description: `Insufficient bank funds. You have **${store.formatNumber(w.bank)}** in your bank.` }] });
-  store.processBank(userId);
-  w = store.getWallet(userId);
-  if (amount > w.bank) return interaction.reply({ embeds: [{ color: 0xed4245, description: `Insufficient bank funds. You have **${store.formatNumber(w.bank)}** in your bank.` }] });
-  w.bank -= amount; w.balance += amount; store.saveWallet(userId);
+  if (!Number.isSafeInteger(w.balance + amount)) return interaction.reply({ content: CONFIG.commands.invalidAmountText, ephemeral: true });
+  w.bank -= amount;
+  w.balance += amount;
+  store.saveWallet(userId);
+  const contribution = taxed ? '\nPool contribution paid before withdrawal: **' + store.formatNumber(taxed) + '**' : '';
   return interaction.reply({ embeds: [{
     color: 0x57f287,
     title: '🏦 Withdrawal',
-    description: `Withdrew **${store.formatNumber(amount)}**\nBank: **${store.formatNumber(w.bank)}** | Purse: **${store.formatNumber(w.balance)}**`,
+    description: `Withdrew **${store.formatNumber(amount)}**\nBank: **${store.formatNumber(w.bank)}** | Purse: **${store.formatNumber(w.balance)}**${contribution}`,
   }] });
 }
 

@@ -43,9 +43,9 @@ function renderUpgradesEmbed(userId, successMessage) {
   const universalIncomeCosts = CONFIG.economy.upgrades.costs.universalIncome;
   const iLvl = w.interestLevel || 0, cLvl = w.cashbackLevel || 0, sLvl = w.spinMultLevel || 0, uLvl = w.universalIncomeMultLevel || 0;
   const bonuses = store.getUserBonuses(userId);
-  const iRate = store.getInterestRate(userId), cRatePct = store.getCashbackRate(userId) * 100, sMult = (1 + sLvl * CONFIG.economy.upgrades.spinMultPerLevel), uChance = bonuses.universalIncomeDoubleChance * 100;
-  const iBaseRate = CONFIG.economy.bank.baseInvestRate + (iLvl * CONFIG.economy.upgrades.interestPerLevel);
-  const cBaseRatePct = cLvl * CONFIG.economy.upgrades.cashbackPerLevel * 100;
+  const iRate = bonuses.interestRate;
+  const cRatePct = bonuses.cashbackRate * 100;
+  const uChance = bonuses.universalIncomeDoubleChance * 100;
   const iCost = iLvl < maxLevel ? interestCosts[iLvl] : null;
   const cCost = cLvl < maxLevel ? cashbackCosts[cLvl] : null;
   const sCost = sLvl < maxLevel ? spinCosts[sLvl] : null;
@@ -59,7 +59,7 @@ function renderUpgradesEmbed(userId, successMessage) {
     return '▰'.repeat(filled) + '▱'.repeat(segments - filled);
   };
 
-  const sMultFull = sMult + bonuses.spinWeightBonus;
+  const sMultFull = bonuses.spinWeight;
   const iGain = CONFIG.economy.upgrades.interestPerLevel * 100;
   const uGain = CONFIG.economy.upgrades.universalIncomePerLevelChance * 100;
   const spinGain = CONFIG.economy.upgrades.spinMultPerLevel;
@@ -67,7 +67,7 @@ function renderUpgradesEmbed(userId, successMessage) {
   const fields = [
     {
       name: '∑ Bank Interest',
-      value: `> ${bar(iLvl, maxLevel)} **Lv ${iLvl}/${maxLevel}**\n> Rate: **${(iRate * 100).toFixed(3)}%**/day (hourly)\n> ${iCost ? `Next: **${((iRate + CONFIG.economy.upgrades.interestPerLevel) * 100).toFixed(3)}%** (+${iGain.toFixed(3)}%) for **${store.formatNumber(iCost)}**` : '✨ **MAXED**'}`,
+      value: `> ${bar(iLvl, maxLevel)} **Lv ${iLvl}/${maxLevel}**\n> Rate: **${(iRate * 100).toFixed(4)}%**/day (hourly)\n> ${iCost ? `Next: **${((iRate + CONFIG.economy.upgrades.interestPerLevel) * 100).toFixed(4)}%** (+${iGain.toFixed(4)}%) for **${store.formatNumber(iCost)}**` : '✨ **MAXED**'}`,
       inline: true,
     },
     {
@@ -77,13 +77,13 @@ function renderUpgradesEmbed(userId, successMessage) {
     },
     { name: '\u200b', value: '\u200b', inline: false },
     {
-      name: '⟳× Spin Payout Mult',
-      value: `> ${bar(sLvl, maxLevel)} **Lv ${sLvl}/${maxLevel}**\n> Multiplier: **${sMultFull.toFixed(2)}x** payout\n> ${sCost ? `Next: **${(sMultFull + spinGain).toFixed(2)}x** (+${spinGain.toFixed(2)}x) for **${store.formatNumber(sCost)}**` : '✨ **MAXED**'}`,
+      name: '⟳× Daily Spin Weight',
+      value: `> ${bar(sLvl, maxLevel)} **Lv ${sLvl}/${maxLevel}**\n> Multiplier: **${sMultFull.toFixed(2)}x** draw weight\n> ${sCost ? `Next: **${(sMultFull + spinGain).toFixed(2)}x** (+${spinGain.toFixed(2)}x) for **${store.formatNumber(sCost)}**` : '✨ **MAXED**'}`,
       inline: true,
     },
     {
       name: '∀× Universal Income Chance',
-      value: `> ${bar(uLvl, maxLevel)} **Lv ${uLvl}/${maxLevel}**\n> Chance: **${uChance.toFixed(2)}%** to double\n> ${uCost ? `Next: **${(uChance + uGain).toFixed(2)}%** (+${uGain.toFixed(1)}%) for **${store.formatNumber(uCost)}**` : '✨ **MAXED**'}`,
+      value: `> ${bar(uLvl, maxLevel)} **Lv ${uLvl}/${maxLevel}**\n> Chance: **${uChance.toFixed(2)}%** for two pool shares\n> ${uCost ? `Next: **${(uChance + uGain).toFixed(2)}%** (+${uGain.toFixed(1)}%) for **${store.formatNumber(uCost)}**` : '✨ **MAXED**'}`,
       inline: true,
     },
     { name: '\u200b', value: '\u200b', inline: false },
@@ -120,16 +120,16 @@ function buildUpgradeButtons(userId) {
 
   const rows = [];
   rows.push(new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId(`upgrade_interest_${userId}`)
+    new ButtonBuilder().setCustomId(`upgrade_interest_${userId}_${iLvl}`)
       .setLabel(iCost ? `∑ Interest (${store.formatNumberShort(iCost)})` : '∑ MAXED')
       .setStyle(iCost ? ButtonStyle.Success : ButtonStyle.Secondary).setDisabled(!iCost || totalFunds < iCost),
-    new ButtonBuilder().setCustomId(`upgrade_cashback_${userId}`)
+    new ButtonBuilder().setCustomId(`upgrade_cashback_${userId}_${cLvl}`)
       .setLabel(cCost ? `↩ Cashback (${store.formatNumberShort(cCost)})` : '↩ MAXED')
       .setStyle(cCost ? ButtonStyle.Success : ButtonStyle.Secondary).setDisabled(!cCost || totalFunds < cCost),
-    new ButtonBuilder().setCustomId(`upgrade_spinmult_${userId}`)
+    new ButtonBuilder().setCustomId(`upgrade_spinmult_${userId}_${sLvl}`)
       .setLabel(sCost ? `⟳ Spin (${store.formatNumberShort(sCost)})` : '⟳ MAXED')
       .setStyle(sCost ? ButtonStyle.Success : ButtonStyle.Secondary).setDisabled(!sCost || totalFunds < sCost),
-    new ButtonBuilder().setCustomId(`upgrade_universalmult_${userId}`)
+    new ButtonBuilder().setCustomId(`upgrade_universalmult_${userId}_${uLvl}`)
       .setLabel(uCost ? `∀ Income (${store.formatNumberShort(uCost)})` : '∀ MAXED')
       .setStyle(uCost ? ButtonStyle.Success : ButtonStyle.Secondary).setDisabled(!uCost || totalFunds < uCost),
   ));
@@ -211,18 +211,18 @@ function renderMysteryBoxEmbed(userId, successMessage) {
   const w = store.getWallet(userId);
   const cost = CONFIG.collectibles.mysteryBox.cost;
   const premiumCost = CONFIG.collectibles.premiumMysteryBox.cost;
-  const maxQty = CONFIG.commands.limits.mysteryBoxQuantity.max;
+
   const totalFunds = (w.balance || 0) + (w.bank || 0);
 
   const fields = [
     {
       name: '🎁 Mystery Box',
-      value: `> **${store.formatNumber(cost)}** coins each • Random collectible item • Up to **${maxQty}** at once\n> Duplicates give coin compensation. ${CONFIG.ui.rarityOrder.length} rarity tiers (includes 🔴 special & 🟡 godly).`,
+      value: `> **${store.formatNumber(cost)}** coins each • Random collectible item • Up to **25** at once\n> Sell extra copies for coins. ${CONFIG.ui.rarityOrder.length} rarity tiers (includes 🔴 special & 🟡 godly).`,
       inline: false,
     },
     {
       name: '💎 Premium Mystery Box',
-      value: `> **${store.formatNumber(premiumCost)}** coins each • No common tier • Starts at **uncommon**\n> Improved odds for rare+ tiers • Up to **${maxQty}** at once`,
+      value: `> **${store.formatNumber(premiumCost)}** coins each • No common tier • Starts at **uncommon**\n> Improved odds for rare+ tiers • Up to **10** at once`,
       inline: false,
     },
   ];
@@ -253,7 +253,16 @@ function renderMysteryBoxEmbed(userId, successMessage) {
 
   if (successMessage) {
     if (successMessage.includes('\n')) {
-      embed.fields.push({ name: '📦 Results', value: successMessage, inline: false });
+      // Discord rejects fields above 1,024 characters. Always retain the totals.
+      let summary = '';
+      for (const line of successMessage.split('\n')) {
+        if (summary.length + line.length > 960) {
+          summary += '\nSee /inventory for all items.';
+          break;
+        }
+        summary += (summary ? '\n' : '') + line;
+      }
+      embed.fields.push({ name: '📦 Results', value: summary, inline: false });
     } else {
       embed.footer = { text: successMessage };
     }
@@ -327,19 +336,32 @@ function renderShopPage(userId, page, successMessage) {
   return { embed, components };
 }
 
-// Helper: deduct coins from wallet, falling back to bank if wallet is short.
-// Returns true if the payment succeeded, false if total funds are insufficient.
-function deductWithBankFallback(w, cost) {
-  if (w.balance >= cost) {
-    w.balance -= cost;
-    return true;
-  }
-  const total = (w.balance || 0) + (w.bank || 0);
-  if (total < cost) return false;
-  const needed = cost - w.balance;
-  w.bank -= needed;
-  w.balance = 0;
-  return true;
+function purchaseBoxes(uid, quantity, premium) {
+  const box = premium ? CONFIG.collectibles.premiumMysteryBox : CONFIG.collectibles.mysteryBox;
+  const total = quantity * box.cost;
+  return store.transaction(() => {
+    store.settleBank(uid);
+    const w = store.getWallet(uid);
+    if (!store.spendFunds(w, total)) return null;
+    const items = [];
+    for (let i = 0; i < quantity; i++) {
+      const item = premium ? store.rollPremiumMysteryBox(uid) : store.rollMysteryBox(uid);
+      const existing = w.inventory.find(inv => inv.id === item.id);
+      if (existing) {
+        existing.count = (existing.count || 1) + 1;
+        items.push({ ...item, isDuplicate: true, count: existing.count });
+      } else {
+        const { id, name, rarity, emoji } = item;
+        w.inventory.push({ id, name, rarity, emoji, obtainedAt: Date.now(), count: 1 });
+        items.push(item);
+      }
+      // A rare drop resets pity immediately, including within a batch.
+      store.applyMysteryBoxStats(uid, [item]);
+    }
+    w.stats.mysteryBox.spent = (w.stats.mysteryBox.spent || 0) + total;
+    store.saveWallet(uid);
+    return items;
+  });
 }
 
 // ── Slash Command Handler ──
@@ -363,22 +385,12 @@ async function handleShopButton(interaction, parts) {
 
   if (action === 'buylucky') {
     if (interaction.user.id !== uid) return interaction.reply({ content: 'Not your shop!', ephemeral: true });
-    const potionCfg = store.getPotionConfig();    const w = store.getWallet(uid);
-    const totalFunds = (w.balance || 0) + (w.bank || 0);
-    if (totalFunds < potionCfg.luckyPotCost) {
-      return interaction.reply({ content: `Need **${store.formatNumber(potionCfg.luckyPotCost)}** coins! (Wallet + Bank combined)`, ephemeral: true });
-    }
-    // Ensure wallet has enough (withdraw from bank if needed)
-    if (w.balance < potionCfg.luckyPotCost) {
-      const needed = potionCfg.luckyPotCost - w.balance;
-      w.bank -= needed;
-      w.balance = potionCfg.luckyPotCost;
-    }    const result = store.buyLuckyPot(uid);
+    const potionCfg = store.getPotionConfig();
+    const result = store.buyLuckyPot(uid);
     if (!result.success) {
       if (result.reason === 'insufficient_funds') return interaction.reply({ content: `Need **${store.formatNumber(potionCfg.luckyPotCost)}** coins!`, ephemeral: true });
       if (result.reason === 'already_active') return interaction.reply({ content: '\u2618\u26b1 You already have an active Lucky Pot!', ephemeral: true });
     }
-    const stackCount = result.stacks || 1;
     const { embed, components } = renderShopPage(uid, 'potions', `\u2618\u26b1 Lucky Pot activated! (+0.5% win chance for 30 mins)`);
     return interaction.update({ content: '', embeds: [embed], components });
   }
@@ -452,48 +464,23 @@ async function handleShopButton(interaction, parts) {
     return interaction.update({ content: '', embeds: [embed], components });
   }
 
-  if (action === 'buybox') {
-    const quantity = parseInt(parts[3], 10) || 1;
+  if (action === 'buybox' || action === 'buyboxp') {
     if (interaction.user.id !== uid) return interaction.reply({ content: 'Not your shop!', ephemeral: true });
-    const w = store.getWallet(uid);
-    const cost = CONFIG.collectibles.mysteryBox.cost;
-    const totalCost = quantity * cost;
-    const totalFunds = (w.balance || 0) + (w.bank || 0);
-
-    if (totalFunds < totalCost) {
-      return interaction.reply({ content: `Need **${store.formatNumber(totalCost)}** coins — you have **${store.formatNumber(totalFunds)}** (wallet + bank)`, ephemeral: true });
+    const quantity = Number(parts[3]);
+    const premium = action === 'buyboxp';
+    if (!(premium ? [1, 5, 10] : [1, 5, 10, 25]).includes(quantity)) {
+      return interaction.reply({ content: 'Select a valid box quantity.', ephemeral: true });
     }
-    // Auto-draw from bank if wallet alone is short
-    if (!deductWithBankFallback(w, totalCost)) {
-      return interaction.reply({ content: `Need **${store.formatNumber(totalCost)}** coins!`, ephemeral: true });
-    }
-    store.ensureWalletStatsShape(w);
-    const items = [];
-
-    for (let i = 0; i < quantity; i++) {
-      const item = store.rollMysteryBox(uid);
-
-      const existing = w.inventory.find(inv => inv.id === item.id);
-      if (existing) {
-        existing.count = (existing.count || 1) + 1;
-        items.push({ ...item, isDuplicate: true, count: existing.count });
-      } else {
-        w.inventory.push({ id: item.id, name: item.name, rarity: item.rarity, emoji: item.emoji, obtainedAt: Date.now(), count: 1 });
-        items.push(item);
-      }
-    }
-
-    w.stats.mysteryBox.spent = (w.stats.mysteryBox.spent || 0) + totalCost;
-    store.applyMysteryBoxStats(uid, items);
-    store.saveWallet(uid);
-
+    const items = purchaseBoxes(uid, quantity, premium);
+    if (!items) return interaction.reply({ content: 'Insufficient funds in your purse and bank.', ephemeral: true });
+    const title = `**Opened x${quantity}${premium ? ' (Premium)' : ''}**`;
     let resultMsg;
     if (quantity === 1) {
       const item = items[0];
       if (item.isDuplicate) {
-        resultMsg = `**Opened x1:**\n> ⚠️ ${item.emoji} **${item.name}** *(duplicate - now x${item.count})*`;
+        resultMsg = `${title}\n> ⚠️ ${item.emoji} **${item.name}** *(duplicate - now x${item.count})*`;
       } else {
-        resultMsg = `**Opened x1:**\n> ${item.emoji} **${item.name}** *(${item.rarity})*`;
+        resultMsg = `${title}\n> ${item.emoji} **${item.name}** *(${item.rarity})*`;
       }
     } else {
       // Group items by id, tracking new and duplicate counts separately
@@ -515,89 +502,7 @@ async function handleShopButton(interaction, parts) {
         if (ra !== rb) return rb - ra; // higher rarity first
         return a.name.localeCompare(b.name);
       });
-      let lines = [`**Opened x${quantity}:**`];
-      for (const entry of sorted) {
-        const total = entry.newCount + entry.dupCount;
-        const countStr = total > 1 ? ` x${total}` : '';
-        if (entry.dupCount === 0) {
-          lines.push(`> ${entry.emoji} **${entry.name}**${countStr} *(${entry.rarity})*`);
-        } else if (entry.newCount === 0) {
-          lines.push(`> ⚠️ ${entry.emoji} **${entry.name}**${countStr} *(duplicate)*`);
-        } else {
-          lines.push(`> ⚠️ ${entry.emoji} **${entry.name}**${countStr} *(${entry.newCount} new, ${entry.dupCount} dupe)*`);
-        }
-      }
-      if (duplicateCount > 0) {
-        lines.push(`> � ${duplicateCount} duplicate(s) stacked in inventory - sell via /inventory`);
-      }
-      resultMsg = lines.join('\n');
-    }
-
-    const { embed, components } = renderShopPage(uid, 'mysterybox', resultMsg);
-    return interaction.update({ content: '', embeds: [embed], components });
-  }
-
-  if (action === 'buyboxp') {
-    const quantity = parseInt(parts[3], 10) || 1;
-    if (interaction.user.id !== uid) return interaction.reply({ content: 'Not your shop!', ephemeral: true });
-    const w = store.getWallet(uid);
-    const cost = CONFIG.collectibles.premiumMysteryBox.cost;
-    const totalCost = quantity * cost;
-    const totalFunds = (w.balance || 0) + (w.bank || 0);
-
-    if (totalFunds < totalCost) {
-      return interaction.reply({ content: `Need **${store.formatNumber(totalCost)}** coins — you have **${store.formatNumber(totalFunds)}** (wallet + bank)`, ephemeral: true });
-    }
-    if (!deductWithBankFallback(w, totalCost)) {
-      return interaction.reply({ content: `Need **${store.formatNumber(totalCost)}** coins!`, ephemeral: true });
-    }
-    store.ensureWalletStatsShape(w);
-    const items = [];
-
-    for (let i = 0; i < quantity; i++) {
-      const item = store.rollPremiumMysteryBox(uid);
-
-      const existing = w.inventory.find(inv => inv.id === item.id);
-      if (existing) {
-        existing.count = (existing.count || 1) + 1;
-        items.push({ ...item, isDuplicate: true, count: existing.count });
-      } else {
-        w.inventory.push({ id: item.id, name: item.name, rarity: item.rarity, emoji: item.emoji, obtainedAt: Date.now(), count: 1 });
-        items.push(item);
-      }
-    }
-
-    w.stats.mysteryBox.spent = (w.stats.mysteryBox.spent || 0) + totalCost;
-    store.applyMysteryBoxStats(uid, items);
-    store.saveWallet(uid);
-
-    let resultMsg;
-    if (quantity === 1) {
-      const item = items[0];
-      if (item.isDuplicate) {
-        resultMsg = `**💎 Opened x1 (Premium):**\n> ⚠️ ${item.emoji} **${item.name}** *(duplicate - now x${item.count})*`;
-      } else {
-        resultMsg = `**💎 Opened x1 (Premium):**\n> ${item.emoji} **${item.name}** *(${item.rarity})*`;
-      }
-    } else {
-      const itemCounts = {};
-      let duplicateCount = 0;
-      for (const item of items) {
-        const key = item.id;
-        if (!itemCounts[key]) itemCounts[key] = { name: item.name, emoji: item.emoji, rarity: item.rarity, newCount: 0, dupCount: 0 };
-        if (item.isDuplicate) {
-          duplicateCount++;
-          itemCounts[key].dupCount++;
-        } else {
-          itemCounts[key].newCount++;
-        }
-      }
-      const sorted = Object.values(itemCounts).sort((a, b) => {
-        const ra = RARITY_ORDER.indexOf(a.rarity), rb = RARITY_ORDER.indexOf(b.rarity);
-        if (ra !== rb) return rb - ra;
-        return a.name.localeCompare(b.name);
-      });
-      let lines = [`**💎 Opened x${quantity} (Premium):**`];
+      let lines = [title];
       for (const entry of sorted) {
         const total = entry.newCount + entry.dupCount;
         const countStr = total > 1 ? ` x${total}` : '';
@@ -618,55 +523,39 @@ async function handleShopButton(interaction, parts) {
     const { embed, components } = renderShopPage(uid, 'mysterybox', resultMsg);
     return interaction.update({ content: '', embeds: [embed], components });
   }
+
 }
 
-async function handleUpgradeButton(interaction, parts) {
-  const action = parts[1], uid = parts[2];
-  if (interaction.user.id !== uid) return interaction.reply({ content: "Not yours!", ephemeral: true });
-  const w = store.getWallet(uid);
+const upgrades = {
+  interest: ['interestLevel', 'interest', 'Interest'],
+  cashback: ['cashbackLevel', 'cashback', 'Cashback'],
+  spinmult: ['spinMultLevel', 'spinMult', 'Spin weight'],
+  universalmult: ['universalIncomeMultLevel', 'universalIncome', 'Hourly share chance'],
+};
 
-  if (action === 'refresh') {
-    const { embed, components } = renderShopPage(uid, 'upgrades');
-    return interaction.update({ content: '', embeds: [embed], components });
+async function handleUpgradeButton(interaction, parts) {
+  const [, action, uid, quotedLevel] = parts;
+  if (interaction.user.id !== uid) return interaction.reply({ content: 'Not your shop!', ephemeral: true });
+  let message;
+  if (action !== 'refresh') {
+    if (!Object.hasOwn(upgrades, action)) return interaction.reply({ content: 'Unknown upgrade.', ephemeral: true });
+    const [field, costKey, label] = upgrades[action];
+    const w = store.getWallet(uid);
+    const level = w[field];
+    // Double-clicks and old messages may quote a lower price.
+    if (String(level) !== quotedLevel) {
+      return interaction.reply({ content: 'This price is out of date. Refresh the shop.', ephemeral: true });
+    }
+    if (level >= CONFIG.economy.upgrades.maxLevel) return interaction.reply({ content: 'Maxed!', ephemeral: true });
+    const cost = CONFIG.economy.upgrades.costs[costKey][level];
+    store.settleBank(uid);
+    if (!store.spendFunds(w, cost)) return interaction.reply({ content: `Need ${store.formatNumber(cost)} (wallet + bank)`, ephemeral: true });
+    w[field]++;
+    store.saveWallet(uid);
+    message = `${label} → Lv ${w[field]}`;
   }
-  if (action === 'interest') {
-    store.processBank(uid);
-    const lvl = w.interestLevel || 0;
-    if (lvl >= CONFIG.economy.upgrades.maxLevel) return interaction.reply({ content: "Maxed!", ephemeral: true });
-    const cost = CONFIG.economy.upgrades.costs.interest[lvl];
-    if (!deductWithBankFallback(w, cost)) return interaction.reply({ content: `Need ${store.formatNumber(cost)} (wallet + bank)`, ephemeral: true });
-    w.interestLevel = lvl + 1; store.saveWallet(uid);
-    const { embed, components } = renderShopPage(uid, 'upgrades', `Interest → Lv ${w.interestLevel}`);
-    return interaction.update({ content: '', embeds: [embed], components });
-  }
-  if (action === 'cashback') {
-    const lvl = w.cashbackLevel || 0;
-    if (lvl >= CONFIG.economy.upgrades.maxLevel) return interaction.reply({ content: "Maxed!", ephemeral: true });
-    const cost = CONFIG.economy.upgrades.costs.cashback[lvl];
-    if (!deductWithBankFallback(w, cost)) return interaction.reply({ content: `Need ${store.formatNumber(cost)} (wallet + bank)`, ephemeral: true });
-    w.cashbackLevel = lvl + 1; store.saveWallet(uid);
-    const { embed, components } = renderShopPage(uid, 'upgrades', `Cashback → Lv ${w.cashbackLevel}`);
-    return interaction.update({ content: '', embeds: [embed], components });
-  }
-  if (action === 'spinmult') {
-    const lvl = w.spinMultLevel || 0;
-    if (lvl >= CONFIG.economy.upgrades.maxLevel) return interaction.reply({ content: "Maxed!", ephemeral: true });
-    const cost = CONFIG.economy.upgrades.costs.spinMult[lvl];
-    if (!deductWithBankFallback(w, cost)) return interaction.reply({ content: `Need ${store.formatNumber(cost)} (wallet + bank)`, ephemeral: true });
-    w.spinMultLevel = lvl + 1; store.saveWallet(uid);
-    const { embed, components } = renderShopPage(uid, 'upgrades', `Spin Payout Mult → Lv ${w.spinMultLevel} (${(1 + w.spinMultLevel * CONFIG.economy.upgrades.spinMultPerLevel).toFixed(2)}x)`);
-    return interaction.update({ content: '', embeds: [embed], components });
-  }
-  if (action === 'universalmult') {
-    const lvl = w.universalIncomeMultLevel || 0;
-    if (lvl >= CONFIG.economy.upgrades.maxLevel) return interaction.reply({ content: "Maxed!", ephemeral: true });
-    const cost = CONFIG.economy.upgrades.costs.universalIncome[lvl];
-    if (!deductWithBankFallback(w, cost)) return interaction.reply({ content: `Need ${store.formatNumber(cost)} (wallet + bank)`, ephemeral: true });
-    w.universalIncomeMultLevel = lvl + 1; store.saveWallet(uid);
-    const newChancePct = ((w.universalIncomeMultLevel * CONFIG.economy.upgrades.universalIncomePerLevelChance) * 100).toFixed(0);
-    const { embed, components } = renderShopPage(uid, 'upgrades', `Income Double → Lv ${w.universalIncomeMultLevel} (${newChancePct}% chance)`);
-    return interaction.update({ content: '', embeds: [embed], components });
-  }
+  const { embed, components } = renderShopPage(uid, 'upgrades', message);
+  return interaction.update({ content: '', embeds: [embed], components });
 }
 
 // ── Select Menu Handler ──

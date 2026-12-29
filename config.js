@@ -15,13 +15,15 @@ const CONFIG = {
   economy: {
     startingCoins: 1000,
     daily: {
-      baseReward: 750,        // slightly higher base to hook new players
-      streakBonusPerDay: 75,  // streak bonus also bumped for early engagement
+      baseReward: 750,
+      streakBonusPerDay: 75,
+      maxStreakBonus: 750,
       claimCooldownMs: 24 * 60 * 60 * 1000,
       streakBreakMs: 48 * 60 * 60 * 1000,
     },
     bank: {
-      baseInvestRate: 0.02,   // 2% base hourly interest – makes early bank feel rewarding
+      baseInvestRate: 0.0025, // daily rate on the first slab, credited hourly
+      maxDailyRate: 0.0075,
       interestAccrualMinuteMs: 60 * 1000,
       payoutIntervalMinutes: 60,
       // Tiered interest: interest is calculated in slabs (like tax brackets).
@@ -43,58 +45,32 @@ const CONFIG = {
       },
     },
     pools: {
-      universalTaxRate: 0.005,
-      universalTaxMinNetWorth: 0, // Win tax always applies
-      lossTaxRate: 0.005,
       hourlyPayoutMs: 60 * 60 * 1000,
-      giveawayExpiryCheckMs: 30 * 1000,
-      // Tiered contribution tax: larger wins are taxed at progressively lower
-      // rates (mirrors bank interest slab design). Base rate = universalTaxRate.
-      // Tiered contribution tax: larger wins are taxed at progressively lower
-      // rates (mirrors bank interest slab design). Base rate = universalTaxRate.
-      // Buffed so tiny wins funnel much more back into the pool while high-roll
-      // jackpots contribute only a sliver.
-      contributionSlabs: [
-        { threshold: 100000,      scale: 100 },     // Slab 1: 0 → 100K, 10000% of base rate
-        { threshold: 1000000,     scale: 10 },      // Slab 2: 100K → 1M, 1000% of base rate
-        { threshold: 10000000,    scale: 0.5 },     // Slab 3: 1M → 10M, 50% of base rate
-        { threshold: 100000000,   scale: 0.2 },     // Slab 4: 10M → 100M, 20% rate
-        { threshold: 1000000000,  scale: 0.1 },     // Slab 5: 100M → 1B, 10% rate
-      ],
-      contributionFinalScale: 0.01,                // Slab 6: above 1B, 1% of base
-      // Hourly wealth tax used to fund both pools from bank balance (not game profit).
-      // Flow: bank interest accrues first, then tax is computed from whole net worth,
-      // deducted from bank, and split between universal and daily spin pools.
+      // Contributions accrue on deposited coins alongside bank interest.
+      // Keep the existing key for the commands that read the slab schedule.
       netWorthTax: {
-        baseRate: 0.0003, // 0.03% hourly base tax before slab scale
+        baseRate: 0.000075, // 0.0075% per hour on the first slab
         minNetWorth: 1000,
         splitToLossPool: 0.5,
-        slabs: [
-          { threshold: 1000000,    scale: 1 },
-          { threshold: 5000000,    scale: 0.8 },
-          { threshold: 25000000,   scale: 0.65 },
-          { threshold: 100000000,  scale: 0.5 },
-          { threshold: 500000000,  scale: 0.38 },
-          { threshold: 2000000000, scale: 0.28 },
-        ],
-        finalScale: 0.2,
       },
     },
     upgrades: {
       maxLevel: 100,
-      interestPerLevel: 0.001,        // 1/10th of old: 100 levels × 0.001 = 0.10 total (same as old 10 × 0.01)
-      cashbackPerLevel: 0.00005,      // 1/10th of old: 100 levels × 0.00005 = 0.005 total
-      spinMultPerLevel: 0.01,         // 1/10th of old: 100 levels × 0.01 = 1.0 total (spin = 1 + lvl*0.01, max 2.0)
-      universalIncomePerLevelChance: 0.01,  // 1/10th of old: 100 levels × 0.01 = 1.0 total
-      universalIncomeChanceCap: 20,
-      // Cost generation parameters (exponential curve, shared for all upgrades).
-      // Cost formula: floor(baseCost * growthRate^level)
-      // Tuned so level 100 costs approximately 1 billion coins instead of 1 trillion.
-      // baseCost=1000 (level 1 start), growthRate≈1.15: 1000*1.15^99 ≈ 1e9
+      interestPerLevel: 0.000025,
+      cashbackPerLevel: 0.00005,
+      spinMultPerLevel: 0.01,
+      universalIncomePerLevelChance: 0.006,
+      universalIncomeChanceCap: 1,
       costParams: {
-        baseCost: 500,        // cheap level 1 – lowers entry barrier
-        growthRate: 1.18,     // steeper curve; level 100 ≈ 4.7B, but first 20 levels are cheap
+        baseCost: 500,
+        growthRate: 1.08,
       },
+    },
+    limits: {
+      cashbackRate: 0.01,
+      minesRefundChance: 0.02,
+      winChanceModifier: 1.02,
+      flipTripleChance: 0.01,
     },
   },
 
@@ -143,7 +119,7 @@ const CONFIG = {
   // -------------------------------
   commands: {
     amountExamples: '100, 4.7k, 1.2m, 2b, 500t, all',
-    invalidAmountText: 'Invalid amount. Use examples like "100", "4.7k", "1.2m", "2b", "500t", or "all"',
+    invalidAmountText: 'Enter a positive amount within your available funds, such as "100", "4.7k", "1.2m", "2b", "500t", or "all"',
     limits: {
       flipQuantity: { min: 1, max: 10 },
       minesCount: { min: 1, max: 15 },
@@ -157,7 +133,7 @@ const CONFIG = {
   // -------------------------------
   games: {
     flip: {
-      winChance: 0.5,
+      winChance: 0.48,
       winMarker: 'W',
       lossMarker: 'L',
     },
@@ -167,19 +143,20 @@ const CONFIG = {
       redNumbers: [1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36],
       payoutProfitMultipliers: {
         redOrBlack: 1,
-        green: 13,
+        green: 35,
         allIn17: 35,
       },
       labels: {
         red: 'Red (2x)',
         black: 'Black (2x)',
-        green: 'Green 0 (14x)',
+        green: 'Green 0 (36x)',
       },
       allIn: {
         luckyNumber: 17,
       },
     },
     blackjack: {
+      decks: 6,
       dealerStandValue: 17,
       naturalBlackjackProfitMultiplier: 1.5,
       labels: {
@@ -190,6 +167,7 @@ const CONFIG = {
       },
     },
     mines: {
+      returnRate: 0.97,
       rows: 4,
       cols: 5,
       symbols: {
@@ -200,7 +178,7 @@ const CONFIG = {
       },
     },
     letItRide: {
-      winChancePerRide: 0.5,
+      winChancePerRide: 0.48,
     },
     duel: {
       winChance: 0.5,
@@ -266,7 +244,7 @@ const CONFIG = {
       },
       pity: {
         luckPerStreakStep: 0.02,
-        maxLuckBonus: 0.5,
+        maxLuckBonus: 0.3,
       },
       luckWeightMultipliers: {
         common: { slope: -0.6, floor: 0.25 },
@@ -298,9 +276,9 @@ const CONFIG = {
       // give each item a little personality rather than a flat buff.
       statBoostPerItem: {
         // base buffs - no mines save
-        common:    { interestRate: 0.000003, cashbackRate: 0.0000005, minesRevealChance: 0, universalDoubleChance: 0.000013, spinWeight: 0.000065 },
-        uncommon:  { interestRate: 0.000009, cashbackRate: 0.0000015, minesRevealChance: 0, universalDoubleChance: 0.000033, spinWeight: 0.0002   },
-        rare:      { interestRate: 0.00003,  cashbackRate: 0.000005,  minesRevealChance: 0, universalDoubleChance: 0.00013,  spinWeight: 0.00065  },
+        common:    { interestRate: 0.0000003, cashbackRate: 0.0000005, minesRevealChance: 0, universalDoubleChance: 0.000013, spinWeight: 0.000065 },
+        uncommon:  { interestRate: 0.0000009, cashbackRate: 0.0000015, minesRevealChance: 0, universalDoubleChance: 0.000033, spinWeight: 0.0002   },
+        rare:      { interestRate: 0.000003,  cashbackRate: 0.000005,  minesRevealChance: 0, universalDoubleChance: 0.00013,  spinWeight: 0.00065  },
         legendary: { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 },
         epic:      { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 },
         mythic:    { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 },
@@ -308,40 +286,24 @@ const CONFIG = {
         special:   { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 },
         godly:     { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 },
       },
-      // Displayed buff per individual item (purely informational - unlocked only when full set is complete).
-      // Each item shows ONE buff type cycling: interest → cashback → mines → income → spin.
-      // Nerfed: cashback/interest kept tight; payout mult and income chance slightly more generous.
-      perItemDisplayBuff: {
-        // keep mines zero for clarity (actual buffs no longer include it for base tiers)
-        common:    { interestRate: 0.000003, cashbackRate: 0.0000005, minesRevealChance: 0, universalDoubleChance: 0.000013, spinWeight: 0.000065 },
-        uncommon:  { interestRate: 0.000009, cashbackRate: 0.0000015, minesRevealChance: 0, universalDoubleChance: 0.000033, spinWeight: 0.0002   },
-        rare:      { interestRate: 0.00003,  cashbackRate: 0.000005,  minesRevealChance: 0, universalDoubleChance: 0.00013,  spinWeight: 0.00065  },
-        // beyond rare the per-item display no longer reflects active bonuses
-        epic:      { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 },
-        legendary: { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 },
-        mythic:    { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 },
-        divine:    { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 },
-        special:   { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 },
-        godly:     { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 },
-      },
-      // Bonus granted when ALL items of a rarity are collected (the only real economy effect).
+      // Bonus granted when ALL items of a rarity are collected (in addition to individual item effects).
       // Nerfed: cashback/interest kept in check; payout mult and income chance more generous.
       collectionCompleteBonus: {
-        common:    { interestRate: 0.00015,  cashbackRate: 0.00002,  minesRevealChance: 0.00025, universalDoubleChance: 0.0006,  spinWeight: 0.003  },
-        uncommon:  { interestRate: 0.0003,   cashbackRate: 0.00005,  minesRevealChance: 0.0005,  universalDoubleChance: 0.0013,  spinWeight: 0.007  },
-        rare:      { interestRate: 0.0006,   cashbackRate: 0.0001,   minesRevealChance: 0.001,   universalDoubleChance: 0.003,   spinWeight: 0.013  },
-        epic:      { interestRate: 0.0015,   cashbackRate: 0.0003,   minesRevealChance: 0.002,   universalDoubleChance: 0.006,   spinWeight: 0.03   },
-        legendary: { interestRate: 0.004,    cashbackRate: 0.0008,   minesRevealChance: 0.005,   universalDoubleChance: 0.013,   spinWeight: 0.065  },
-        mythic:    { interestRate: 0.009,    cashbackRate: 0.0018,   minesRevealChance: 0.012,   universalDoubleChance: 0.032,   spinWeight: 0.16   },
-        divine:    { interestRate: 0.015,    cashbackRate: 0.003,    minesRevealChance: 0.025,   universalDoubleChance: 0.065,   spinWeight: 0.32   },
-        special:   { interestRate: 0.03,     cashbackRate: 0.006,    minesRevealChance: 0.05,   universalDoubleChance: 0.15,   spinWeight: 0.7    },
-        godly:     { interestRate: 0.06,     cashbackRate: 0.012,    minesRevealChance: 0.1,    universalDoubleChance: 0.3,   spinWeight: 1.5    },
+        common:    { interestRate: 0.0000015,  cashbackRate: 0.0000016,  minesRevealChance: 0.000025, universalDoubleChance: 0.00024,  spinWeight: 0.003  },
+        uncommon:  { interestRate: 0.000003,   cashbackRate: 0.000004,  minesRevealChance: 0.00005,  universalDoubleChance: 0.00052,  spinWeight: 0.007  },
+        rare:      { interestRate: 0.000006,   cashbackRate: 0.000008,   minesRevealChance: 0.0001,   universalDoubleChance: 0.0012,   spinWeight: 0.013  },
+        epic:      { interestRate: 0.000015,   cashbackRate: 0.000024,   minesRevealChance: 0.0002,   universalDoubleChance: 0.0024,   spinWeight: 0.03   },
+        legendary: { interestRate: 0.00004,    cashbackRate: 0.000064,   minesRevealChance: 0.0005,   universalDoubleChance: 0.0052,   spinWeight: 0.065  },
+        mythic:    { interestRate: 0.00009,    cashbackRate: 0.000144,   minesRevealChance: 0.0012,   universalDoubleChance: 0.0128,   spinWeight: 0.16   },
+        divine:    { interestRate: 0.00015,    cashbackRate: 0.00024,    minesRevealChance: 0.0025,   universalDoubleChance: 0.026,   spinWeight: 0.32   },
+        special:   { interestRate: 0.0003,     cashbackRate: 0.00048,    minesRevealChance: 0.005,   universalDoubleChance: 0.06,   spinWeight: 0.7    },
+        godly:     { interestRate: 0.0006,     cashbackRate: 0.00096,    minesRevealChance: 0.01,    universalDoubleChance: 0.12,   spinWeight: 1.5    },
       },
     },
 
     // Premium mystery box - no common tier, proportional odds
     premiumMysteryBox: {
-      cost: 350000,  // slightly more accessible premium boxes
+      cost: 17500,  // five regular boxes for one guaranteed uncommon-or-better draw
       duplicateCompensationByRarity: {
         uncommon: 3500,
         rare: 12000,
@@ -352,7 +314,7 @@ const CONFIG = {
       },
       pity: {
         luckPerStreakStep: 0.02,
-        maxLuckBonus: 0.5,
+        maxLuckBonus: 0.3,
       },
       luckWeightMultipliers: {
         uncommon:  { slope: -0.35, floor: 0.35 },
@@ -457,7 +419,8 @@ const CONFIG = {
   // XP system
   // -------------------------------
   xp: {
-    perGame: 25,           // flat XP per completed game, not scaled by bet
+    perGame: 25,
+    minimumStake: 25, // also required to build a loss streak
     levelCostParams: {
       baseCost: 100,       // XP required to go from level 0→1
       growthRate: 1.08,    // exponential growth; creates an exponential curve
@@ -484,7 +447,7 @@ const CONFIG = {
     ],
     // Tiny cumulative stat bonuses awarded every 10 XP levels
     bonusPerTenLevels: {
-      interestRate: 0.0002,         // +0.02% bank interest per 10 levels
+      interestRate: 0.000008,       // +0.0008% bank interest per 10 levels
       cashbackRate: 0.00003,        // +0.003% loss cashback per 10 levels
       universalDoubleChance: 0.002, // +0.2% income double chance per 10 levels
     },
@@ -507,6 +470,9 @@ const CONFIG = {
   },
 };
 
+// Match contributions to the interest schedule so even the highest slab earns
+// more than its pool contribution at the base rate.
+Object.assign(CONFIG.economy.pools.netWorthTax, CONFIG.economy.bank.tieredInterest);
 CONFIG.games.mines.total = CONFIG.games.mines.rows * CONFIG.games.mines.cols;
 
 // ── Generate upgrade cost arrays from costParams ──
@@ -560,26 +526,23 @@ const CUSTOM_COLLECTIBLES = [
     name: 'Quantum Coin',
     rarity: 'legendary',
     emoji: '🪙',
-    description: '2% chance to triple coin flip payout.',
-    effect: { type: 'flipTripleChance', value: 0.02, label: '🪙 2% flip 3x payout' },
+    description: '1% chance to triple the profit on a winning flip.',
+    effect: { type: 'flipTripleChance', value: 0.01, label: '🪙 1% chance of 3× flip profit' },
   },
-  // additional examples below – no logic is wired up for them yet, but
-  // they demonstrate the structure and will show up in the UI.
+  // Set-only collectibles have no individual gameplay bonus.
   {
     id: 'epic_blazing_dice',
     name: 'Blazing Dice',
     rarity: 'epic',
     emoji: '🎲',
-    description: 'Mildly lucky on the roulette wheel.',
-    effect: { type: 'rouletteEdge', value: 0.01, label: '🎲 Roulette edge +1%' },
+    description: 'Collectible for the Epic set.',
   },
   {
     id: 'mythic_star_amulet',
     name: 'Star Amulet',
     rarity: 'mythic',
     emoji: '✨',
-    description: 'Subtle bonus on all games.',
-    effect: { type: 'genericBonus', value: 0.005, label: '✨ Generic bonus +0.5%' },
+    description: 'Collectible for the Mythic set.',
   },
 ];
 
@@ -639,8 +602,6 @@ const STARTING_COINS = CONFIG.economy.startingCoins;
 const DAILY_BASE = CONFIG.economy.daily.baseReward;
 const DAILY_STREAK_BONUS = CONFIG.economy.daily.streakBonusPerDay;
 const BASE_INVEST_RATE = CONFIG.economy.bank.baseInvestRate;
-const POOL_TAX_RATE = CONFIG.economy.pools.universalTaxRate;
-const LOSS_POOL_RATE = CONFIG.economy.pools.lossTaxRate;
 const MYSTERY_BOX_COST = CONFIG.collectibles.mysteryBox.cost;
 const UPGRADE_COSTS = CONFIG.economy.upgrades.costs.interest;
 const SPIN_MULT_COSTS = CONFIG.economy.upgrades.costs.spinMult;
@@ -655,8 +616,6 @@ module.exports = {
   DAILY_BASE,
   DAILY_STREAK_BONUS,
   BASE_INVEST_RATE,
-  POOL_TAX_RATE,
-  LOSS_POOL_RATE,
   MYSTERY_BOX_COST,
   UPGRADE_COSTS,
   SPIN_MULT_COSTS,

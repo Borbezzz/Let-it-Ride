@@ -1,6 +1,7 @@
 const { SlashCommandBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
   UserSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
 const { CONFIG } = require('../config');
+const { boxWeights } = require('../utils/economy');
 const store = require('../data/store');
 
 // ── Runtime Tuning Keys (existing) ──
@@ -17,10 +18,15 @@ const TUNING_KEYS = {
 // ── Economy Override System ──
 // Modifiable economy values stored in runtime state so they persist across restarts.
 
+// Even with every item owned, no streak should make duplicate resale profitable.
+const box = CONFIG.collectibles.mysteryBox;
+const weights = boxWeights(box, box.pity.maxLuckBonus);
+const resale = weights.reduce((sum, e) => sum + e.weight * box.duplicateCompensationByRarity[e.rarity], 0);
+const minBoxCost = Math.floor(resale / weights.reduce((sum, e) => sum + e.weight, 0)) + 1;
+
 const ECONOMY_KEYS = {
-  mysteryBoxCost:    { path: ['collectibles', 'mysteryBox', 'cost'],        label: 'Mystery Box Cost',    type: 'int',   min: 1,    max: 100000000 },
-  universalTaxRate:  { path: ['economy', 'pools', 'universalTaxRate'],      label: 'Universal Tax Rate',  type: 'float', min: 0,    max: 1 },
-  lossTaxRate:       { path: ['economy', 'pools', 'lossTaxRate'],           label: 'Loss Tax Rate',       type: 'float', min: 0,    max: 1 },
+  mysteryBoxCost:    { path: ['collectibles', 'mysteryBox', 'cost'],        label: 'Mystery Box Cost',    type: 'int',   min: minBoxCost,    max: 100000000 },
+  bankContribution:  { path: ['economy', 'pools', 'netWorthTax', 'baseRate'], label: 'Hourly Bank Contribution', type: 'float', min: 0, max: 0.0001 },
   dailyBaseReward:   { path: ['economy', 'daily', 'baseReward'],            label: 'Daily Base Reward',   type: 'int',   min: 0,    max: 10000000 },
   dailyStreakBonus:  { path: ['economy', 'daily', 'streakBonusPerDay'],     label: 'Daily Streak Bonus',  type: 'int',   min: 0,    max: 1000000 },
   startingCoins:     { path: ['economy', 'startingCoins'],                  label: 'Starting Coins',      type: 'int',   min: 0,    max: 10000000 },
@@ -66,10 +72,12 @@ function saveEconomyOverrides(overrides) {
 function applyEconomyOverrides() {
   const overrides = getEconomyOverrides();
   for (const [key, value] of Object.entries(overrides)) {
-    if (ECONOMY_KEYS[key]) {
-      setConfigValue(ECONOMY_KEYS[key].path, value);
+    if (ECONOMY_KEYS[key] && Number.isFinite(value)) {
+      const { path, min, max } = ECONOMY_KEYS[key];
+      setConfigValue(path, Math.max(min, Math.min(max, value)));
     }
-    if (UPGRADE_COST_KEYS[key]) {
+    if (UPGRADE_COST_KEYS[key] && Array.isArray(value) && value.length === CONFIG.economy.upgrades.maxLevel
+      && value.every(n => Number.isSafeInteger(n) && n > 0)) {
       setConfigValue(UPGRADE_COST_KEYS[key].path, value);
     }
   }
@@ -92,7 +100,7 @@ function getSession(adminId) {
 // ── Formatting Helpers ──
 
 function fmtNum(n) { return store.formatNumber(n); }
-function fmtPct(n) { return (n * 100).toFixed(2) + '%'; }
+function fmtPct(n) { return (n * 100).toFixed(4) + '%'; }
 
 function formatEconomySnapshot() {
   const lines = [];
@@ -613,7 +621,7 @@ async function handleAdminModal(interaction, ADMIN_IDS, onRuntimeConfigUpdated) 
         if (s.endsWith('m')) return Math.round(parseFloat(s) * 1000000);
         if (s.endsWith('k')) return Math.round(parseFloat(s) * 1000);
         return parseInt(s, 10);
-      }).filter(v => Number.isFinite(v) && v >= 0);
+      }).filter(v => Number.isSafeInteger(v) && v > 0);
       if (values.length !== CONFIG.economy.upgrades.maxLevel) continue;
       setConfigValue(meta.path, values);
       overrides[key] = values;

@@ -60,7 +60,7 @@ function clampEmbed(embed) {
 // ─── Shared helpers ───────────────────────────────────────────────────────────
 
 /** Gather all win-chance modifier components for a user. */
-function buildWinChanceSummary(userId) {
+function buildWinChanceSummary(userId, game = 'flip') {
   const potions = store.getActivePotions(userId);
   const potionConfig = store.getPotionConfig();
   const luckyStacks = potions.lucky ? (potions.lucky.stacks ? potions.lucky.stacks.length : 1) : 0;
@@ -68,8 +68,8 @@ function buildWinChanceSummary(userId) {
   const unluckyPotPenalty = potions.unlucky ? potionConfig.unluckyPotPenalty : 0;
   const pityStatus = store.getUserPityStatus(userId);
   const streakBoost = pityStatus.active ? (pityStatus.winChanceBoost || 0) : 0;
-  const totalBoost = luckyPotBoost - unluckyPotPenalty + streakBoost;
-  const modifier = 1 + totalBoost;
+  const modifier = store.getWinChanceModifier(userId, Date.now(), game);
+  const totalBoost = modifier - 1;
   return { luckyStacks, luckyPotBoost, unluckyPotPenalty, streakBoost, totalBoost, modifier, potions, potionConfig, pityStatus };
 }
 
@@ -84,7 +84,7 @@ function renderGameplayPage(username, userId) {
   // Win Chance modifier block
   const { luckyStacks, luckyPotBoost, unluckyPotPenalty, streakBoost, totalBoost, potions, pityStatus } = buildWinChanceSummary(userId);
   const sign = totalBoost >= 0 ? '+' : '';
-  let winText = `> **Total modifier: ${sign}${(totalBoost * 100).toFixed(1)}%** *(applied multiplicatively to each game's base win chance)*\n`;
+  let winText = `> **Total modifier: ${sign}${(totalBoost * 100).toFixed(1)}%** *(applied to the base flip chance)*\n`;
   if (luckyPotBoost > 0) {
     const mins = Math.max(0, Math.ceil((potions.lucky.expiresAt - Date.now()) / 60000));
     winText += `> ⏳ Lucky Pot (${luckyStacks} stack${luckyStacks !== 1 ? 's' : ''}, ${mins}m left): **+${(luckyPotBoost * 100).toFixed(1)}%**\n`;
@@ -116,18 +116,18 @@ function renderGameplayPage(username, userId) {
     luckText = `> ● ${stackBar} **${boostPct}%/${maxPct}%** (🔥 ${minsLeft}m left)\n`;
     luckText += `> Triggered at streak: **${pityStatus.buffStreak}** losses\n`;
     luckText += `> *Keep losing in a row to upgrade  - a higher streak replaces the buff.*\n`;
-    luckText += `> *Any win **clears** this buff and resets your streak to 0.*`;
+    luckText += `> *A flip win **clears** this buff and resets your streak to 0.*`;
   } else {
     const lossesNeeded = Math.max(1, pityStatus.activationThreshold - pityStatus.lossStreak);
     luckText = `> ○ ${stackBar} **0%/${maxPct}%** *(not active)*\n`;
     luckText += `> Lose **${lossesNeeded}** more in a row to trigger (streak: ${pityStatus.lossStreak})\n`;
     luckText += `> *Stacks are counted only from your current unbroken losing run.*\n`;
-    luckText += `> *A win clears the buff and resets the streak  - no carryover.*`;
+    luckText += `> *Only flips of at least ${CONFIG.xp.minimumStake} coins build the streak. A flip win resets it.*`;
   }
   const luckFooter = `\n> Current loss streak: **${pityStatus.lossStreak}** · Best: **${pityStatus.bestLossStreak}** · Total triggers: **${pityStatus.triggers}**`;
 
   // Cashback
-  const cashTotal = (base.cashbackRate + items.cashbackRate + (xpBonuses.cashbackRate || 0)) * 100;
+  const cashTotal = bonuses.cashbackRate * 100;
   let cbText = `> **${cashTotal.toFixed(2)}%** of losses returned as coins\n`;
   if (base.cashbackRate > 0) cbText += `> 🔧 Upgrades: **${(base.cashbackRate * 100).toFixed(2)}%**\n`;
   if (items.cashbackRate > 0) cbText += `> 🎒 Items: **+${(items.cashbackRate * 100).toFixed(2)}%**\n`;
@@ -136,7 +136,7 @@ function renderGameplayPage(username, userId) {
 
   // Mines Save
   const revealTotal = (base.minesRevealChance + items.minesRevealChance) * 100;
-  let minesText = `> **${revealTotal.toFixed(2)}%** chance to reveal & survive a mine\n`;
+  let minesText = `> **${revealTotal.toFixed(2)}%** chance to end a mine hit with a stake refund\n`;
   if (items.minesRevealChance > 0) minesText += `> 🎒 Items: **+${(items.minesRevealChance * 100).toFixed(2)}%**\n`;
   if (revealTotal === 0) minesText += `> *0%  - upgrades don't affect mines; items only*`;
 
@@ -148,7 +148,7 @@ function renderGameplayPage(username, userId) {
 
   // Pre-truncate every fixed field to the per-field limit first.
   const fixedFields = [
-    { name: '🎯 Win Chance (Flip·Duel·LIR)', value: truncateField(winText.trimEnd()),         inline: false },
+    { name: '🎯 Flip Win Chance', value: truncateField(winText.trimEnd()),         inline: false },
     { name: '☘ Losing Streak Luck',           value: truncateField(luckText + luckFooter),     inline: false },
     { name: '↩ Cashback',                      value: truncateField(cbText.trimEnd()),          inline: true  },
     { name: '⛁⌖ Mines Save',                  value: truncateField(minesText.trimEnd()),       inline: true  },
@@ -212,15 +212,15 @@ function renderPassivePage(username, userId) {
   const baseIntPct = base.interestRate * 100;
   const itemIntPct = items.interestRate * 100;
   const xpIntPct = (xpBonuses.interestRate || 0) * 100;
-  const totalIntPct = baseIntPct + itemIntPct + xpIntPct;
-  let intText = `> **${totalIntPct.toFixed(3)}%/day** applied to your bank balance\n`;
-  intText += `> 🔧 Upgrades: **${baseIntPct.toFixed(3)}%/day**\n`;
-  if (itemIntPct > 0) intText += `> 🎒 Items: **+${itemIntPct.toFixed(3)}%/day**\n`;
-  if (xpIntPct) intText += `> ⭐ XP Level: **+${xpIntPct.toFixed(3)}%/day**\n`;
-  intText += `> *(Tiered slabs: full rate on first 1 M, ×0.5 on 1-10 M, ×0.1 above 10 M)*`;
+  const totalIntPct = bonuses.interestRate * 100;
+  let intText = `> **${totalIntPct.toFixed(4)}%/day** applied to your bank balance\n`;
+  intText += `> 🔧 Upgrades: **${baseIntPct.toFixed(4)}%/day**\n`;
+  if (itemIntPct > 0) intText += `> 🎒 Items: **+${itemIntPct.toFixed(4)}%/day**\n`;
+  if (xpIntPct) intText += `> ⭐ XP Level: **+${xpIntPct.toFixed(4)}%/day**\n`;
+  intText += `> *(Full rate on the first 500k. See /bank for higher tiers and pool contributions.)*`;
 
   // Daily Spin Multiplier
-  const totalSpin = base.spinWeight + items.spinWeight;
+  const totalSpin = bonuses.spinWeight;
   let spinText = `> **${totalSpin.toFixed(2)}x** spin weight\n`;
   spinText += `> 🔧 Upgrades: **${base.spinWeight.toFixed(2)}x** (each upgrade level adds +${CONFIG.economy.upgrades.spinMultPerLevel.toFixed(2)}x)\n`;
   if (items.spinWeight > 0) spinText += `> 🎒 Items: **+${items.spinWeight.toFixed(2)}x**\n`;
@@ -230,19 +230,19 @@ function renderPassivePage(username, userId) {
   const baseDoublePct = base.universalDoubleChance * 100;
   const itemDoublePct = items.universalDoubleChance * 100;
   const xpDoublePct = (xpBonuses.universalDoubleChance || 0) * 100;
-  const totalDoublePct = baseDoublePct + itemDoublePct + xpDoublePct;
-  let incomeText = `> **${totalDoublePct.toFixed(1)}%** chance each hourly payout is ×2\n`;
+  const totalDoublePct = bonuses.universalIncomeDoubleChance * 100;
+  let incomeText = `> **${totalDoublePct.toFixed(1)}%** chance of two shares in the hourly pool\n`;
   incomeText += `> 🔧 Upgrades: **${baseDoublePct.toFixed(1)}%** (each upgrade level adds +${(CONFIG.economy.upgrades.universalIncomePerLevelChance * 100).toFixed(1)}%)\n`;
   if (itemDoublePct > 0) incomeText += `> 🎒 Items: **+${itemDoublePct.toFixed(1)}%**\n`;
   if (xpDoublePct) incomeText += `> ⭐ XP Level: **+${xpDoublePct.toFixed(1)}%**\n`;
-  incomeText += `> *(If triggered, your share of the hourly universal pool is doubled for that payout.)*`;
+  incomeText += `> *(Each share receives an equal portion of the funded pool.)*`;
 
   return clampEmbed({
     title: `✦ ${username}'s Effects  - Passive`,
     color: 0x2b2d31,
     fields: [
       { name: '∑ Bank Interest', value: intText, inline: false },
-      { name: '⟳× Spin Multiplier', value: spinText, inline: false },
+      { name: '⟳× Spin Weight', value: spinText, inline: false },
       { name: '∀× Income Double Chance', value: incomeText, inline: false },
       { name: 'Legend', value: '> 🔧 Upgrades · 🎒 Items · ⭐ XP · ⏳ Temp', inline: false },
     ],
@@ -273,18 +273,11 @@ function renderFlipPage(username, userId) {
 }
 
 function renderDuelPage(username, userId) {
-  const baseChance = CONFIG.games.duel.winChance;
-  const { totalBoost, modifier } = buildWinChanceSummary(userId);
-  const effectiveChance = baseChance * modifier;
-  const sign = totalBoost >= 0 ? '+' : '';
-  const cashbackRate = store.getCashbackRate(userId);
-
-  let text = `> Base win chance: **${(baseChance * 100).toFixed(1)}%**\n`;
-  text += `> Win chance modifier: **${sign}${(totalBoost * 100).toFixed(1)}%** → multiplier **${modifier.toFixed(4)}x**\n`;
-  text += `> Effective win chance: **${(effectiveChance * 100).toFixed(2)}%**\n`;
-  text += `> Payout on win: **2x** stake (winner takes all)\n`;
-  text += `> Cashback on loss: **${(cashbackRate * 100).toFixed(2)}%** of stake returned\n`;
-  text += `> *Each player's modifier is computed from their own active effects.*`;
+  const mask = store.getItemEffects(userId).duelWinBoost || 0;
+  const potion = store.getWinChanceModifier(userId, Date.now(), 'duel');
+  const text = `> Equal stakes, winner takes both. Base chance **${CONFIG.games.duel.winChance * 100}%**.\n`
+    + `> Your potion modifier is **${potion.toFixed(3)}×**. Mask bonus **${(100 * mask).toFixed(1)}%**.\n`
+    + '> Both players’ effects determine the final odds. Duels award no cashback, XP or flip luck.';
 
   return clampEmbed({
     title: `✦ ${username}'s Effects  - Duel`,
@@ -298,7 +291,7 @@ function renderDuelPage(username, userId) {
 
 function renderLetItRidePage(username, userId) {
   const baseChance = CONFIG.games.letItRide.winChancePerRide;
-  const { totalBoost, modifier } = buildWinChanceSummary(userId);
+  const { totalBoost, modifier } = buildWinChanceSummary(userId, 'letitride');
   const effectiveChance = baseChance * modifier;
   const sign = totalBoost >= 0 ? '+' : '';
   const cashbackRate = store.getCashbackRate(userId);
@@ -320,16 +313,15 @@ function renderLetItRidePage(username, userId) {
 }
 
 function renderBlackjackPage(username, userId) {
-  const cashbackRate = store.getCashbackRate(userId);
   const bjCfg = CONFIG.games.blackjack;
 
-  let text = `> Dealer stands at: **${bjCfg.dealerStandValue}**\n`;
+  let text = `> ${bjCfg.decks} decks • Dealer stands on **${bjCfg.dealerStandValue}**\n`;
   text += `> Natural blackjack: **+${bjCfg.naturalBlackjackProfitMultiplier}x** profit (${1 + bjCfg.naturalBlackjackProfitMultiplier}x total payout)\n`;
   text += `> Regular win: **2x** bet (+1x profit)\n`;
   text += `> Push (tie): bet returned · Bust/loss: bet lost\n`;
-  text += `> Double/Split available under standard rules\n`;
+  text += `> Double or split on your first two cards. Split aces receive one card each.\n`;
   text += `> Win chance modifier: **not applied**  - outcome is card-based\n`;
-  text += `> Cashback on loss: **${(cashbackRate * 100).toFixed(2)}%** of bet returned`;
+  text += `> No cashback. At timeout the dealer plays out the hand as a stand.`;
 
   return clampEmbed({
     title: `✦ ${username}'s Effects  - Blackjack`,
@@ -353,8 +345,8 @@ function renderMinesPage(username, userId) {
   const revealPct = ((base.minesRevealChance + items.minesRevealChance) * 100).toFixed(2);
 
   let text = `> Grid: **${rows}×${cols}** (${total} tiles total), mines: 1-15\n`;
-  text += `> Each safe tile found multiplies the pot; hit a mine and you lose\n`;
-  text += `> Mine save/reveal chance: **${revealPct}%**  - survives a mine hit\n`;
+  text += `> Payout equals ${CONFIG.games.mines.returnRate * 100}% of the stake divided by the chance of surviving your picks.\n`;
+  text += `> Chance to refund your initial stake and end the round on a mine hit: **${revealPct}%**\n`;
   if (items.minesRevealChance > 0) text += `> 🎒 Items: **+${(items.minesRevealChance * 100).toFixed(2)}%** (base is 0%)\n`;
   if (parseFloat(revealPct) === 0) text += `> *No mine save chance  - items only, upgrades don't affect mines*\n`;
   text += `> Win chance modifier: **not applied**  - tile picks are pure RNG\n`;

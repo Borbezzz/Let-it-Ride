@@ -119,23 +119,43 @@ async function handleGiveawayModal(interaction) {
   const giveawayChannel = await interaction.client.channels.fetch(GIVEAWAY_CHANNEL_ID).catch(() => null);
   if (!giveawayChannel) return interaction.reply({ content: 'Could not find the giveaway channel.', ephemeral: true });
 
-  store.setBalance(userId, bal - amount);
-
   const durationMs = durationSeconds * 1000;
-  const giveaway = store.createGiveaway(userId, amount, durationMs, GIVEAWAY_CHANNEL_ID, giveawayNote);
+  const escrow = store.transaction(() => {
+    const freshBalance = store.getBalance(userId);
+    const freshAmount = store.parseAmount(rawAmount, freshBalance);
+    if (freshAmount !== amount) {
+      return { error: `Your balance changed. You now have **${store.formatNumber(freshBalance)}** coins.` };
+    }
+    store.setBalance(userId, freshBalance - freshAmount);
+    const giveaway = store.createGiveaway(userId, freshAmount, durationMs, GIVEAWAY_CHANNEL_ID, giveawayNote);
+    return { giveaway, amount: freshAmount };
+  });
+  if (escrow.error) return interaction.reply({ content: escrow.error, ephemeral: true });
+  const { giveaway, amount: escrowedAmount } = escrow;
 
-  const endTime = Math.floor((Date.now() + durationMs) / 1000);
+  const endTime = Math.floor(giveaway.expiresAt / 1000);
   const rows = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(`giveaway_join_${giveaway.id}`).setLabel('Join Giveaway').setStyle(ButtonStyle.Success),
   );
 
-  const giveawayPostMessage = await giveawayChannel.send({
-    content:
-      `🎉 **GIVEAWAY STARTED!**\n\nHost: <@${userId}>\nPrize Pool: **${store.formatNumber(amount)}** coins\n` +
-      `${giveaway.message ? `Message: ${giveaway.message}\n` : ''}` +
-      `Participants: 0\nEnds: <t:${endTime}:R>\n\nUse the button below to join!`,
-    components: [rows],
-  });
+  let giveawayPostMessage;
+  try {
+    giveawayPostMessage = await giveawayChannel.send({
+      content:
+        `🎉 **GIVEAWAY STARTED!**\n\nHost: <@${userId}>\nPrize Pool: **${store.formatNumber(escrowedAmount)}** coins\n` +
+        `${giveaway.message ? `Message: ${giveaway.message}\n` : ''}` +
+        `Participants: 0\nEnds: <t:${endTime}:R>\n\nUse the button below to join!`,
+      components: [rows],
+    });
+  } catch {
+    store.transaction(() => {
+      const activeGiveaway = store.getGiveaway(giveaway.id);
+      if (!activeGiveaway) return;
+      store.setBalance(userId, store.getBalance(userId) + escrowedAmount);
+      store.removeGiveaway(giveaway.id);
+    });
+    return interaction.reply({ content: 'Could not post the giveaway. Your coins were refunded.', ephemeral: true });
+  }
 
   store.setGiveawayMessageRef(giveaway.id, giveawayPostMessage.id, GIVEAWAY_CHANNEL_ID);
   if (_scheduleGiveawayTimer) _scheduleGiveawayTimer(giveaway.id);
@@ -152,18 +172,22 @@ async function handleGiveawayJoin(interaction, giveawayId) {
   if (giveaway.participants.includes(userId)) return interaction.reply({ content: 'You already joined this giveaway!', ephemeral: true });
   if (userId === giveaway.initiatorId) return interaction.reply({ content: 'You cannot join your own giveaway!', ephemeral: true });
 
-  store.joinGiveaway(giveawayId, userId);
+  if (!store.joinGiveaway(giveawayId, userId)) {
+    return interaction.reply({ content: 'Giveaway has ended or you already joined.', ephemeral: true });
+  }
+  const updatedGiveaway = store.getGiveaway(giveawayId);
+  if (!updatedGiveaway) return interaction.reply({ content: 'Giveaway has ended.', ephemeral: true });
   await interaction.deferUpdate();
-  const endTime = Math.floor(giveaway.expiresAt / 1000);
+  const endTime = Math.floor(updatedGiveaway.expiresAt / 1000);
   await interaction.editReply({
     content:
-      `🎉 **GIVEAWAY STARTED!**\n\nHost: <@${giveaway.initiatorId}>\nPrize Pool: **${store.formatNumber(giveaway.amount)}** coins\n` +
-      `${giveaway.message ? `Message: ${giveaway.message}\n` : ''}` +
-      `Participants: ${giveaway.participants.length}\nEnds: <t:${endTime}:R>\n\nUse the button below to join!`,
+      `🎉 **GIVEAWAY STARTED!**\n\nHost: <@${updatedGiveaway.initiatorId}>\nPrize Pool: **${store.formatNumber(updatedGiveaway.amount)}** coins\n` +
+      `${updatedGiveaway.message ? `Message: ${updatedGiveaway.message}\n` : ''}` +
+      `Participants: ${updatedGiveaway.participants.length}\nEnds: <t:${endTime}:R>\n\nUse the button below to join!`,
     components: interaction.message.components,
   });
   return interaction.followUp({
-    content: `You joined the giveaway! Participants: ${giveaway.participants.length}`,
+    content: `You joined the giveaway! Participants: ${updatedGiveaway.participants.length}`,
     ephemeral: true,
   });
 }

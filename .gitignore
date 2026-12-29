@@ -10,6 +10,7 @@ node_modules/
 
 # Player data (SQLite database)
 data/gambling.db
+data/gambling.db.*
 data/gambling.db-wal
 data/gambling.db-shm
 data/*.pre-restore*

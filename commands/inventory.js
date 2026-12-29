@@ -3,7 +3,6 @@ const { CONFIG, RARITIES } = require('../config');
 const store = require('../data/store');
 
 const RARITY_ORDER = CONFIG.ui.rarityOrder;
-const INVENTORY_TABS = ['overview', ...RARITY_ORDER];
 
 // how many items to show per rarity page; chosen to stay well below Discord's
 // 4096 character limit for an embed description.  The UI already included
@@ -15,14 +14,14 @@ const ITEMS_PER_PAGE = CONFIG.ui.inventoryItemsPerPage || 15;
 const ITEM_BUFF_TYPES = ['interestRate', 'cashbackRate', 'minesRevealChance', 'universalDoubleChance', 'spinWeight'];
 const ITEM_BUFF_LABELS = ['∑', '↩', '⛁⌖', '∀×', '⟳×'];
 
-function getItemDisplayBuff(item, allItemsOfRarity) {
-  const idx = allItemsOfRarity.findIndex(c => c.id === item.id);
-  const typeIdx = (idx >= 0 ? idx : 0) % 5;
-  const type = ITEM_BUFF_TYPES[typeIdx];
-  const label = ITEM_BUFF_LABELS[typeIdx];
-  const cfg = CONFIG.collectibles.mysteryBox.perItemDisplayBuff[item.rarity] || {};
-  const value = cfg[type] || 0;
-  return { type, label, value };
+function itemEffects(item) {
+  const stats = CONFIG.collectibles.mysteryBox.statBoostPerItem[item.rarity];
+  const parts = [];
+  for (const [index, type] of ITEM_BUFF_TYPES.entries()) {
+    if (!stats?.[type]) continue;
+    parts.push(formatItemBuffDisplay({ type, label: ITEM_BUFF_LABELS[index], value: stats[type] }));
+  }
+  return parts.join(' · ') || item.customEffect?.label || 'Set progress';
 }
 
 function formatItemBuffDisplay({ type, label, value }) {
@@ -131,9 +130,9 @@ function renderInventoryOverview(userId, username) {
   description += `\n**Total Stat Boosts**\n`;
   description += `> ∑ Interest: **+${fmtPct(t.interestRate, '/day')}**\n`;
   description += `> ↩ Cashback: **+${fmtPct(t.cashbackRate)}**\n`;
-  description += `> ⛁⌖ Mines Save: **+${fmtPct(t.minesRevealChance)}**\n`;
+  description += `> ⛁⌖ Mines Refund: **+${fmtPct(t.minesRevealChance)}**\n`;
   description += `> ∀× Income Double: **+${fmtPct(t.universalDoubleChance)}**\n`;
-  description += `> ⟳× Spin Payout: **+${fmtWeight(t.spinWeight)}**\n`;
+  description += `> ⟳× Spin Weight: **+${fmtWeight(t.spinWeight)}**\n`;
 
   const completed = RARITY_ORDER.filter(r => cs.byRarity[r].complete);
   if (completed.length > 0) {
@@ -153,14 +152,12 @@ function renderInventoryOverview(userId, username) {
 }
 
 function calcRarityBoosts(items, ownedIds, rarity) {
-  const cfg = CONFIG.collectibles.mysteryBox.perItemDisplayBuff[rarity] || {};
-  const owned = { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 };
-  const full  = { interestRate: 0, cashbackRate: 0, minesRevealChance: 0, universalDoubleChance: 0, spinWeight: 0 };
-  for (let i = 0; i < items.length; i++) {
-    const type = ITEM_BUFF_TYPES[i % 5];
-    const val  = cfg[type] || 0;
-    full[type] += val;
-    if (ownedIds.has(items[i].id)) owned[type] += val;
+  const cfg = CONFIG.collectibles.mysteryBox.statBoostPerItem[rarity] || {};
+  const count = items.filter(item => ownedIds.has(item.id)).length;
+  const owned = {}, full = {};
+  for (const type of ITEM_BUFF_TYPES) {
+    owned[type] = count * (cfg[type] || 0);
+    full[type] = items.length * (cfg[type] || 0);
   }
   return { owned, full };
 }
@@ -191,16 +188,19 @@ function renderInventoryRarityPage(userId, username, rarity, page = 0) {
     description += `**Set Bonus** (${tag}):\n`;
     if (cb.interestRate)         description += `> - ∑ Interest: **+${fmtPct(cb.interestRate, '/day')}**\n`;
     if (cb.cashbackRate)         description += `> - ↩ Cashback: **+${fmtPct(cb.cashbackRate)}**\n`;
-    if (cb.minesRevealChance)    description += `> - ⛁⌖ Mines Save: **+${fmtPct(cb.minesRevealChance)}**\n`;
+    if (cb.minesRevealChance)    description += `> - ⛁⌖ Mines Refund: **+${fmtPct(cb.minesRevealChance)}**\n`;
     if (cb.universalDoubleChance)description += `> - ∀× Income Double: **+${fmtPct(cb.universalDoubleChance)}**\n`;
-    if (cb.spinWeight)           description += `> - ⟳× Spin Payout: **+${fmtWeight(cb.spinWeight)}**\n`;
+    if (cb.spinWeight)           description += `> - ⟳× Spin Weight: **+${fmtWeight(cb.spinWeight)}**\n`;
   }
   description += '\n';
 
   const boosts = calcRarityBoosts(allItems, cs.ownedIds, rarity);
   const fullWithBonus = { ...boosts.full };
   if (cb) {
-    for (const key of Object.keys(fullWithBonus)) fullWithBonus[key] += cb[key] || 0;
+    for (const key of Object.keys(fullWithBonus)) {
+      fullWithBonus[key] += cb[key] || 0;
+      if (info.complete) boosts.owned[key] += cb[key] || 0;
+    }
   }
   if (Object.values(fullWithBonus).some(v => v > 0)) {
     const ownedBoostLines = [];
@@ -240,7 +240,7 @@ function renderInventoryRarityPage(userId, username, rarity, page = 0) {
 
   for (const item of pageItems) {
     const owned = cs.ownedIds.has(item.id);
-    const buffStr = formatItemBuffDisplay(getItemDisplayBuff(item, allItems));
+    const buffStr = itemEffects(item);
     const count = invCountMap[item.id] || 0;
     const countTag = count > 1 ? ` **(x${count})**` : '';
     if (owned) {
@@ -310,10 +310,8 @@ async function handleInventory(interaction) {
 }
 
 async function handleInventoryButton(interaction, parts) {
-  console.log('inventory button clicked', interaction.customId, parts);
   try {
     const parsed = parseInventoryCustomId(interaction.customId);
-    console.log('parsed inventory id', parsed);
     if (!parsed) {
       // respond so Discord doesn't show a "This interaction failed" message
       return interaction.reply({ content: 'Unknown inventory action.', ephemeral: true });
@@ -359,11 +357,10 @@ async function handleInventoryButton(interaction, parts) {
     console.error('Interaction context:', {
       customId: interaction.customId,
       userId: interaction.user.id,
-      parsed: parsed,
       stack: err && err.stack
     });
     if (!interaction.replied && !interaction.deferred) {
-      return interaction.reply({ content: `Something went wrong with your inventory.\nError: ${err && err.message}`, ephemeral: true });
+      return interaction.reply({ content: 'Something went wrong with your inventory.', ephemeral: true });
     }
   }
 }

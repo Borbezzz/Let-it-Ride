@@ -14,7 +14,8 @@ const PAGE_TITLES = [
 const TOTAL_PAGES = PAGE_TITLES.length;
 
 function buildEconomyPage() {
-  const taxPct = (CONFIG.economy.pools.universalTaxRate * 100).toFixed(1);
+  const { daily, bank, pools } = CONFIG.economy;
+  const taxPct = (pools.netWorthTax.baseRate * 100).toFixed(4);
   return {
     title: PAGE_TITLES[0],
     color: 0x2b2d31,
@@ -27,34 +28,18 @@ function buildEconomyPage() {
       },
       {
         name: '📈 How to Earn',
-        value: `> Use **/daily** to claim free coins and build a streak bonus. When you win a game, **${taxPct}%** of your profit is taxed and split between the **Hourly Pool** and the **Daily Pool**. The hourly pool is split equally to everyone each hour (straight to your bank). The daily pool is given to one lucky player each day at 11:15 AM. Losses are tracked for stats, but you are not taxed on losses.`,
+        value: `> **/daily** pays ${daily.baseReward} coins plus ${daily.streakBonusPerDay} per extra day, up to ${daily.baseReward + daily.maxStreakBonus} coins. Claim every 24–48 hours to keep your streak.\n> Bank savings earn up to **${bank.maxDailyRate * 100}% per day** before contributions. Check **/bank** for your rate and tiers.`,
         inline: false,
       },
       {
-        name: '🏦 Pool Contribution Slabs',
-        value: (() => {
-          const contSlabs = CONFIG.economy.pools.contributionSlabs || [];
-          const contFinal = CONFIG.economy.pools.contributionFinalScale ?? 0.01;
-          let lines = `> Your **${taxPct}%** win tax always applies, but **how much of it** reaches the pools depends on the size of your win. Early on, small wins contribute much more to keep you motivated!\n`;
-          let prev = 0;
-          for (let i = 0; i < contSlabs.length; i++) {
-            const s = contSlabs[i];
-            const pct = (s.scale * 100).toFixed(0);
-            lines += `> • ${store.formatNumber(prev)} – ${store.formatNumber(s.threshold)}: **${pct}%** of tax added to pools\n`;
-            prev = s.threshold;
-          }
-          const finalPct = contFinal * 100;
-          const finalFmt = finalPct >= 0.1 ? finalPct.toFixed(1) : finalPct.toFixed(2);
-          lines += `> • ${store.formatNumber(prev)}+: **${finalFmt}%** of tax added to pools\n`;
-          lines += `> Use **/pool** and click 📊 Breakdown to see live contribution totals per slab.`;
-          return lines;
-        })(),
+        name: '🏦 How the pools work',
+        value: `> Bank balances of ${store.formatNumber(pools.netWorthTax.minNetWorth)} or more contribute **${taxPct}% per hour** on the first tier. Contributions settle hourly and before spending savings.\n> Half funds hourly bank payouts. Each wallet has one share with a chance of two. Half funds the daily spin at 11:15 server time. Spin weight improves the chance to win the whole pool. See **/pool**.`,
         inline: false,
       },
       { name: '\u200b', value: '\u200b', inline: false },
       {
         name: '🛒 Shop - /shop',
-        value: '> **/shop** has three sections:\n> \n> **Upgrades** - Permanently boost your passive stats:\n> ∑ Bank Interest, ↩ Cashback, ⟳× Spin Mult, ∀× Universal Income Mult\n> \n> **Potions** - Temporary effects lasting 30 min:\n> ☘⚱ Lucky Pot (100k) - boosts your win chance by +0.5% (1 at a time)\n> ✕⚱ Unlucky Pot (200k) - reduces another player\'s win chance by -25%\n> \n> **🎁 Mystery Boxes** - Buy boxes to get collectible items that passively boost your stats. Use **/shop** to buy, **/inventory** to view your collection.',
+        value: '> **/shop** has three sections:\n> \n> **Upgrades** - Permanently boost your passive stats:\n> ∑ Bank Interest, ↩ Cashback, ⟳× Spin Weight, ∀× Extra Share Chance\n> \n> **Potions** - Temporary effects lasting 30 min:\n> ☘⚱ Lucky Pot (100k) - boosts your win chance by +0.5% (1 at a time)\n> ✕⚱ Unlucky Pot (200k) - reduces another player\'s win chance by -25%\n> \n> **🎁 Mystery Boxes** - Buy boxes to get collectible items that passively boost your stats. Use **/shop** to buy, **/inventory** to view your collection.',
         inline: false,
       },
       {
@@ -74,13 +59,13 @@ function buildGamesCommandsPage() {
     fields: [
       {
         name: '🎮 Games',
-        value: '> **Flip** - Classic coin flip. Pure 50/50, roughly break-even before cashback.\n'
-          + '> **Roulette** - Red or black: **-2.70%** EV (house edge from the 0). Green straight up is a big gamble at **-62.16%** EV.\n'
-          + '> **All-In 17 Black** - Straight-up single number bet, similar to roulette odds.\n'
-          + '> **Blackjack** - Your skill determines the edge. No fixed EV.\n'
-          + '> **Mines** - Reveal tiles on a grid, cash out anytime. Multiplier grows with each safe pick, but one mine ends it.\n'
-          + '> **Let It Ride** - Double or bust, keep going or walk away. Each step is 50/50.\n'
-          + '> **Duel** - Challenge someone. Equal stakes in, one random winner takes all.',
+        value: `> **Flip** pays 2× at a base win chance of ${CONFIG.games.flip.winChance * 100}%.\n`
+          + '> **Roulette** pays 2× on red or black and 36× on zero. All three return 36/37 of each bet on average before cashback.\n'
+          + '> **All-In 17** bets your confirmed purse on a single number for a 36× payout.\n'
+          + '> **Blackjack** uses six decks and pays 3:2 profit on a natural. Unfinished hands stand at timeout.\n'
+          + `> **Mines** pays ${CONFIG.games.mines.returnRate * 100}% divided by the probability of reaching your safe tile count. Cash out after a safe pick.\n`
+          + `> **Let It Ride** doubles the pot on each success with a base chance of ${CONFIG.games.letItRide.winChancePerRide * 100}% per step.\n`
+          + '> **Duel** puts both stakes into a pot. The winner takes the entire pot.',
         inline: false,
       },
       { name: '\u200b', value: '\u200b', inline: false },
@@ -118,18 +103,18 @@ function buildModifiersPage() {
     fields: [
       {
         name: 'All Effects',
-        value: '> ☘ **Luck** — Win-chance buff from losing streaks (Flip, Duel, LIR). Stacks with Lucky Pot.\n> ∑ **Interest** — Hourly payout on bank (tiered, see /bank)\n> ↩ **Cashback** — % of every loss returned\n> ⟳× **Spin Mult** — Multiplies spin winnings\n> ∀× **Income Mult** — Chance to ×2 hourly payout\n> ⛁⌖ **Mines Save** — Survive hitting a mine\n> \n> **Shop upgrades:** ∑ ↩ ⟳× ∀×  ·  **Collectibles:** all of the above',
+        value: '> **Cashback** returns up to 1% on losses in Flip, Roulette, Let It Ride and Mines.\n> **Mines Save** ends the game and refunds the original stake on a mine hit, up to a 2% chance.\n> **Quantum Coin** gives a 1% chance of triple profit on a winning flip. Extra copies do not increase the odds.',
         inline: false,
       },
       { name: '\u200b', value: '\u200b', inline: false },
       {
         name: '☘ How Luck Works',
-        value: '> Lose **3+ in a row** (Flip/Duel) to trigger a luck buff:\n> **3-7 losses:** +0.25%/loss · **8-12:** +0.5%/loss\n> Lasts **5 min**, higher streak replaces lower. Win resets streak but active buff keeps running.\n> *Let It Ride doesn\'t count toward streak.*',
+        value: `> Flip losses of at least **${CONFIG.xp.minimumStake} coins** build luck. Losses 3–7 add 0.1% each and 8–12 add 0.2% each. The bonus multiplies the base flip chance and clears after five minutes or the next flip win. At maximum luck with a Lucky Pot, the win chance is **${(CONFIG.games.flip.winChance * CONFIG.economy.limits.winChanceModifier * 100).toFixed(2)}%**.`,
         inline: false,
       },
       {
         name: '∑ Bank Interest Slabs',
-        value: '> Full rate **r** on first 500K, then reduced:\n> 500K-2M: ×0.70 · 2M-10M: ×0.45 · 10M-50M: ×0.25\n> 50M-250M: ×0.12 · 250M-1B: ×0.05 · 1B+: ×0.02\n> Rate **r** = 2% base + upgrades + collectibles. Details in `/bank`.',
+        value: '> Full rate **r** on first 500K, then reduced:\n> 500K-2M: ×0.70 · 2M-10M: ×0.45 · 10M-50M: ×0.25\n> 50M-250M: ×0.12 · 250M-1B: ×0.05 · 1B+: ×0.02\n> Rate **r** starts at 0.25% per day. Upgrades, XP and items raise it up to 0.75%. Details in `/bank`.',
         inline: false,
       },
     ],
@@ -187,7 +172,7 @@ function buildCollectiblesPage() {
       { name: '\u200b', value: '\u200b', inline: false },
       {
         name: '📦 Collectible Buffs',
-        value: '> Every collectible you own passively boosts your account. Higher rarity means bigger effect per item:\n> \n> ∑ **Bank Interest**, ↩ **Cashback**, ☘ **Luck**, ⟳× **Spin Weight**, ∀× **Universal Income Chance**, ⛁⌖ **Mines Save**\n> \n> Collecting **every item of a rarity tier** awards a **set completion bonus** on top. Duplicates are auto-converted to coins based on rarity (see Dupe Compensation above).\n> \n> Browse with **/inventory**, check the server with **/collection**, swap with **/trade**.',
+        value: '> Each distinct common, uncommon and rare item boosts passive stats. Higher tiers unlock set bonuses and some have unique effects.\n> \n> ∑ **Bank Interest**, ↩ **Cashback**, ☘ **Luck**, ⟳× **Spin Weight**, ∀× **Universal Income Chance**, ⛁⌖ **Mines Save**\n> \n> Collecting **every item of a rarity tier** awards a **set completion bonus** on top. Sell duplicates in /shop or /inventory. Each miss below Epic adds 2% box luck, up to 30%. Epic or higher resets it immediately.\n> \n> Browse with **/inventory**, check the server with **/collection**, swap with **/trade**.',
         inline: false,
       },
     ],
@@ -207,11 +192,11 @@ function buildXpRanksPage() {
   return {
     title: PAGE_TITLES[4],
     color: 0x2b2d31,
-    description: '> Level up by playing games. Every game gives XP, and higher levels unlock titles and permanent stat boosts.',
+    description: '> Level up by playing games. Higher levels unlock titles and permanent stat boosts.',
     fields: [
       {
         name: '⭐ How XP Works',
-        value: `> You earn **${xpCfg.perGame} XP** for every game you complete (win or lose).\n> XP requirements grow exponentially — early levels are fast, later levels take more games.\n> Max level: **${xpCfg.maxLevel}**. Use **/stats** → XP tab to see your progress and chart.`,
+        value: `> You earn **${xpCfg.perGame} XP** for a win or loss on a stake of at least **${xpCfg.minimumStake} coins**. Duels and ties give no XP.\n> XP requirements grow exponentially — early levels are fast, later levels take more games.\n> Max level: **${xpCfg.maxLevel}**. Use **/stats** → XP tab to see your progress and chart.`,
         inline: false,
       },
       {
@@ -221,13 +206,13 @@ function buildXpRanksPage() {
       },
       {
         name: '📈 Level Bonuses',
-        value: `> Every **10 levels**, you earn permanent stat boosts:\n> \n> ∑ **Bank Interest**: **+${(bonusPer10.interestRate * 100).toFixed(2)}%** per 10 levels\n> ↩ **Loss Cashback**: **+${(bonusPer10.cashbackRate * 100).toFixed(3)}%** per 10 levels\n> ∀× **Income Double Chance**: **+${(bonusPer10.universalDoubleChance * 100).toFixed(1)}%** per 10 levels\n> \n> These bonuses stack with upgrades and collectible bonuses.`,
+        value: `> Every **10 levels**, you earn permanent stat boosts:\n> \n> ∑ **Bank Interest**: **+${(bonusPer10.interestRate * 100).toFixed(4)}%** per 10 levels\n> ↩ **Loss Cashback**: **+${(bonusPer10.cashbackRate * 100).toFixed(3)}%** per 10 levels\n> ∀× **Income Double Chance**: **+${(bonusPer10.universalDoubleChance * 100).toFixed(1)}%** per 10 levels\n> \n> These bonuses stack with upgrades and collectible bonuses.`,
         inline: true,
       },
       { name: '\u200b', value: '\u200b', inline: false },
       {
         name: '🔄 How Stats & Boosts Stack',
-        value: '> Your **effective rate** for each stat = base + upgrade levels + XP bonuses + collectible bonuses + set completion bonuses.\n> \n> **Example — Bank Interest:**\n> Base rate + (upgrade level × per-level rate) + (XP milestone bonuses) + (collectible per-item bonuses) + (set completion bonus)\n> \n> All sources add together. Nothing multiplies — it\'s purely additive stacking.\n> \n> View your full breakdown: **/effects** for active buffs, **/bank** for interest breakdown, **/stats** → XP for level bonuses.',
+        value: '> Your base rate, upgrade levels, XP and unique collectible bonuses add up to the cap for each effect. Check **/effects** for your current rates, **/bank** for the tiers and **/stats** for XP.',
         inline: false,
       },
     ],
@@ -253,8 +238,6 @@ function buildNumberShorthandsPage() {
           '> **b**: Billion (1,000,000,000)',
           '> **t**: Trillion (1,000,000,000,000)',
           '> **qa**: Quadrillion (1,000,000,000,000,000)',
-          '> **qi**: Quintillion (1,000,000,000,000,000,000)',
-          '> **sx**: Sextillion (1,000,000,000,000,000,000,000)',
         ].join('\n'),
         inline: false,
       },

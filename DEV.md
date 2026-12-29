@@ -6,7 +6,7 @@ Technical details for anyone working on or hosting the bot.
 
 ## Setup
 
-**Requirements:** Node.js 18+, a Discord application with bot token, bot invited with `applications.commands` scope.
+**Requirements:** Node.js 22 or 24, a Discord application with bot token, bot invited with `applications.commands` scope.
 
 ```bash
 npm install
@@ -93,10 +93,21 @@ Sessions (blackjack, mines, trades, duels, giveaways) are held in memory `Map`s 
 
 - **Interaction routing:** `bot.js` dispatches slash commands, buttons, select menus, and modals to handler modules.
 - **Embed colours:** Green `0x57f287` win · Red `0xed4245` loss · Blue `0x5865f2` neutral · Dark `0x2b2d31` info.
-- **Schedulers:** Hourly pool payout, daily spin 11:15 AM, giveaway expiry every 30 s, hourly DB backup.
+- **Schedulers:** Hourly pool payout, daily spin 11:15 AM, per-giveaway expiry timers, hourly DB backup.
 - **RNG:** `Math.random()` — not cryptographic.
 
 ---
+
+## Economy checks
+
+Run `npm ci`, `npm test` and `npm run simulate` from the project root. Tests and simulations set `NODE_ENV=test` before loading the store. This selects in-memory SQLite and skips the old JSON importer. Keep that setting out of the running bot.
+
+- The simulator compares 10,000 synthetic wallets over 500 flips of 1,000 coins, starting with 100,000 each. It deliberately grants maximum luck and a potion throughout. Its baseline uses the flip settings at `f5cbe29`, one Quantum Coin and level 100 cashback. The new case uses the full cashback ceiling.
+- The return checks ignore coin rounding in the player’s favor. They cover each legal Mines depth, ride depths through 53, roulette and duplicate resale. These bounds describe fixed strategies with the default settings. The separate blackjack model compares five million rounds per shoe size using a fixed basic strategy, one split, doubling after splits and a dealer who stands on soft 17. Its result is a sample estimate. Tests exercise the actual hand settlements.
+- `utils/economy.js` computes marginal bank rates, streak rewards and box weights. `utils/pools.js` divides funded pools and settles giveaways. Wallet writes and the matching session update belong in one synchronous `store.transaction`. Send Discord replies after settlement.
+- Interest and contributions share a timestamp. Call `processBank` before changing a deposit or rate, and `settleBank` before spending savings. Pending interest and contribution fractions live in wallet stats. Existing balances, upgrades, streak counts and inventories are retained.
+- When upgrading, old funded rides cash out their saved pot and old Mines sessions return the stake once. Pre-upgrade blackjack hands without valid controls stand at timeout. Pending duels remain funded. Old unplaced roulette prompts can be reopened. New game controls are specific to their session.
+- The contribution breakdown starts fresh under the new tier schedule. The old statistics remain in SQLite. Saved admin overrides can change prices and rewards. Check the economy panel when comparing a running bot with the default simulation.
 
 ## Configuration (`config.js`)
 
